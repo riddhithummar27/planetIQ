@@ -1,0 +1,347 @@
+"""Google Earth Engine satellite processing service (Sentinel-2, Landsat, Sentinel-5P)."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from typing import Any
+import ee
+from app.config import settings
+from app.schemas import HistoricalPoint, SatellitePassInfo, SpectralMetrics
+from app.services.geospatial import build_zone_grid
+from app.services.ml_models import model_suite
+
+
+class GEEUnavailableError(RuntimeError):
+    """Raised when Google Earth Engine is not authenticated or configured."""
+
+
+_gee_initialized = False
+
+
+def initialize_gee() -> tuple[bool, str]:
+    """Initialize Google Earth Engine using configured project and credentials."""
+    global _gee_initialized
+    project = settings.gee_project_id.strip()
+    if not project or project == "your-gee-cloud-project-id":
+        return False, (
+            "GEE_PROJECT_ID is not set in backend/.env. "
+            "Register a free Google Earth Engine Cloud project, run `earthengine authenticate`, "
+            "and set GEE_PROJECT_ID."
+        )
+
+    if _gee_initialized:
+        return True, f"Google Earth Engine initialized (project: {project})"
+
+    try:
+        key_path = settings.gee_service_account_key.strip()
+        if key_path:
+            creds = ee.ServiceAccountCredentials(None, key_file=key_path)
+            ee.Initialize(credentials=creds, project=project)
+        else:
+            ee.Initialize(project=project)
+        _gee_initialized = True
+        return True, f"Google Earth Engine initialized (project: {project})"
+    except Exception as exc:  # noqa: BLE001
+        return False, (
+            f"Google Earth Engine authentication required ({exc}). "
+            "Run `d:\\planetIQ\\backend\\.venv\\Scripts\\earthengine.exe authenticate` "
+            "and ensure GEE_PROJECT_ID is set in backend/.env."
+        )
+
+
+def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int = 65) -> ee.Image:
+    """Build Sentinel-2 SR composite with SCL cloud/shadow/cirrus pixel masking and NDVI/EVI/NDWI/MNDWI/NDBI."""
+    def mask_and_indices(img: ee.Image) -> ee.Image:
+        scl = img.select("SCL")
+        # SCL: 3=cloud shadow, 8=cloud med, 9=cloud high, 10=cirrus, 11=snow/ice
+        clear_scl = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))
+        qa = img.select("QA60")
+        clear_qa = qa.bitwiseAnd(1 << 10).eq(0).And(qa.bitwiseAnd(1 << 11).eq(0))
+        cloud_mask = clear_scl.And(clear_qa)
+        scaled = img.select(["B2", "B3", "B4", "B8", "B11"]).multiply(0.0001)
+        ndvi = scaled.normalizedDifference(["B8", "B4"]).rename("ndvi")
+        evi = scaled.expression(
+            "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
+            {"NIR": scaled.select("B8"), "RED": scaled.select("B4"), "BLUE": scaled.select("B2")},
+        ).rename("evi")
+        ndwi = scaled.normalizedDifference(["B3", "B8"]).rename("ndwi")
+        mndwi = scaled.normalizedDifference(["B3", "B11"]).rename("mndwi")
+        ndbi = scaled.normalizedDifference(["B11", "B8"]).rename("ndbi")
+        return img.addBands([ndvi, evi, ndwi, mndwi, ndbi]).updateMask(cloud_mask)
+
+    col = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud))
+        .map(mask_and_indices)
+    )
+    return col.select(["ndvi", "evi", "ndwi", "mndwi", "ndbi"]).median()
+
+
+def _landsat_lst_range(aoi: ee.Geometry, start: str, end: str) -> ee.Image:
+    """Compute Landsat 8/9 Land Surface Temperature in Celsius."""
+    def prep_lst(img: ee.Image) -> ee.Image:
+        qa = img.select("QA_PIXEL")
+        clear = qa.bitwiseAnd(1 << 3).eq(0).And(qa.bitwiseAnd(1 << 4).eq(0))
+        lst_c = img.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("lst_c")
+        return lst_c.updateMask(clear)
+
+    l8 = ee.ImageCollection("LANDSAT/LC08/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
+    l9 = ee.ImageCollection("LANDSAT/LC09/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
+    return l8.merge(l9).median()
+
+
+def _s5p_range(aoi: ee.Geometry, start: str, end: str, use_nrti: bool = False) -> ee.Image:
+    """Aggregate Sentinel-5P TROPOMI NO2, SO2, CO, and Absorbing Aerosol Index."""
+    tier = "NRTI" if use_nrti else "OFFL"
+    no2 = (
+        ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_NO2")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .select("tropospheric_NO2_column_number_density")
+        .mean()
+        .multiply(1e6)
+        .rename("no2_umol_m2")
+    )
+    so2 = (
+        ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_SO2")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .select("SO2_column_number_density")
+        .mean()
+        .multiply(1e6)
+        .rename("so2_umol_m2")
+    )
+    co = (
+        ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_CO")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .select("CO_column_number_density")
+        .mean()
+        .multiply(1e3)
+        .rename("co_mmol_m2")
+    )
+    aer = (
+        ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_AER_AI")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .select("absorbing_aerosol_index")
+        .mean()
+        .rename("aerosol_index")
+    )
+    return ee.Image.cat([no2, so2, co, aer])
+
+
+def _worldcover_ratios() -> ee.Image:
+    """Return 10m ESA WorldCover v200 binary percentage bands (0 or 100) for tree, water, and built-up."""
+    wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
+    tree_pct = wc.eq(10).Or(wc.eq(95)).multiply(100).rename("tree_ratio_pct")
+    water_pct = wc.eq(80).Or(wc.eq(90)).multiply(100).rename("water_ratio_pct")
+    built_pct = wc.eq(50).multiply(100).rename("built_ratio_pct")
+    return ee.Image.cat([tree_pct, water_pct, built_pct])
+
+
+def _combined_stack_range(
+    aoi: ee.Geometry,
+    start: str,
+    end: str,
+    use_nrti: bool = False,
+    max_cloud: int = 35,
+    include_worldcover: bool = True,
+) -> ee.Image:
+    s2 = _s2_composite_range(aoi, start, end, max_cloud=max_cloud)
+    bands = [
+        s2,
+        _landsat_lst_range(aoi, start, end),
+        _s5p_range(aoi, start, end, use_nrti=use_nrti),
+    ]
+    if include_worldcover:
+        bands.append(_worldcover_ratios())
+    else:
+        tree_pct = s2.select("ndvi").gte(0.32).multiply(100).rename("tree_ratio_pct")
+        water_pct = s2.select("mndwi").gte(0.05).Or(s2.select("ndwi").gte(0.12)).multiply(100).rename("water_ratio_pct")
+        built_pct = (
+            s2.select("ndbi")
+            .gte(0.0)
+            .And(s2.select("ndvi").lt(0.28))
+            .And(s2.select("mndwi").lt(0.05))
+            .multiply(100)
+            .rename("built_ratio_pct")
+        )
+        bands.append(ee.Image.cat([tree_pct, water_pct, built_pct]))
+    return ee.Image.cat(bands)
+
+
+def _props_to_metrics(props: dict[str, Any]) -> SpectralMetrics:
+    def f(key: str, default: float) -> float:
+        val = props.get(key)
+        return float(val) if val is not None else default
+
+    ndbi = f("ndbi", 0.0)
+    built_pct = max(0.0, min(100.0, f("built_ratio_pct", max(2.0, min(98.0, (ndbi + 0.35) / 0.70 * 100.0)))))
+    tree_pct = max(0.0, min(100.0, f("tree_ratio_pct", 0.0)))
+    water_pct = max(0.0, min(100.0, f("water_ratio_pct", 0.0)))
+    urban_fraction = max(0.02, min(0.98, built_pct / 100.0 if built_pct > 0 else (ndbi + 0.35) / 0.70))
+    return SpectralMetrics(
+        ndvi=round(f("ndvi", 0.25), 4),
+        evi=round(f("evi", 0.20), 4),
+        ndwi=round(f("ndwi", -0.10), 4),
+        mndwi=round(f("mndwi", -0.12), 4),
+        lst_c=round(f("lst_c", 29.0), 2),
+        no2_umol_m2=round(max(0.0, f("no2_umol_m2", 45.0)), 2),
+        so2_umol_m2=round(max(0.0, f("so2_umol_m2", 60.0)), 2),
+        co_mmol_m2=round(max(0.0, f("co_mmol_m2", 26.0)), 2),
+        aerosol_index=round(f("aerosol_index", 0.2), 3),
+        urban_fraction=round(urban_fraction, 3),
+        tree_ratio_pct=round(tree_pct, 1),
+        water_ratio_pct=round(water_pct, 1),
+        built_ratio_pct=round(built_pct, 1),
+    )
+
+
+def _grid_to_ee_fc(grid_gdf: Any) -> ee.FeatureCollection:
+    ee_features = []
+    for _, row in grid_gdf.iterrows():
+        coords = [list(row.geometry.exterior.coords)]
+        ee_features.append(
+            ee.Feature(
+                ee.Geometry.Polygon(coords),
+                {"zone_index": int(row["zone_index"]), "zone_name": str(row["zone_name"])},
+            )
+        )
+    return ee.FeatureCollection(ee_features)
+
+
+def fetch_location_satellite_data(
+    lat: float,
+    lon: float,
+    radius_km: float = 3.0,
+    target_year: int = 2025,
+) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str]:
+    """Query Google Earth Engine for sub-zone metrics, WorldCover ratios, RGB tile URL, and historical series."""
+    ok, msg = initialize_gee()
+    if not ok:
+        raise GEEUnavailableError(msg)
+
+    grid_gdf = build_zone_grid(lat, lon, radius_km=radius_km, grid_size=5)
+    aoi = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1200)
+    fc = _grid_to_ee_fc(grid_gdf)
+
+    start, end = f"{target_year}-01-01", f"{target_year}-12-31"
+    stack = _combined_stack_range(aoi, start, end, include_worldcover=True)
+    reduced = stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=30).getInfo()
+
+    zone_metrics_by_idx: dict[int, SpectralMetrics] = {}
+    for feat in reduced.get("features", []):
+        props = feat.get("properties") or {}
+        idx = int(props["zone_index"])
+        zone_metrics_by_idx[idx] = _props_to_metrics(props)
+
+    zone_metrics = [zone_metrics_by_idx[i] for i in range(len(grid_gdf))]
+
+    # Generate live Sentinel-2 true-color RGB satellite tile URL for MapLibre
+    s2_rgb = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
+        .median()
+    )
+    satellite_tile_url = ""
+    try:
+        map_id = s2_rgb.getMapId({"bands": ["B4", "B3", "B2"], "min": 200, "max": 2800, "gamma": 1.3})
+        satellite_tile_url = str(map_id["tile_fetcher"].url_format)
+    except Exception:  # noqa: BLE001
+        satellite_tile_url = ""
+
+    years = sorted({2020, 2021, 2022, 2023, 2024, target_year})
+
+    def _fetch_year(yr: int) -> HistoricalPoint:
+        yr_stats = _combined_stack_range(aoi, f"{yr}-01-01", f"{yr}-12-31", include_worldcover=False).reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=aoi, scale=100, maxPixels=1e7
+        ).getInfo()
+        m = _props_to_metrics(yr_stats or {})
+        scores, _ = model_suite.evaluate(m)
+        return HistoricalPoint(
+            year=yr,
+            ndvi=m.ndvi,
+            evi=m.evi,
+            ndwi=m.ndwi,
+            mndwi=m.mndwi,
+            lst_c=m.lst_c,
+            no2_umol_m2=m.no2_umol_m2,
+            so2_umol_m2=m.so2_umol_m2,
+            co_mmol_m2=m.co_mmol_m2,
+            aerosol_index=m.aerosol_index,
+            urban_fraction=m.urban_fraction,
+            tree_ratio_pct=m.tree_ratio_pct,
+            water_ratio_pct=m.water_ratio_pct,
+            built_ratio_pct=m.built_ratio_pct,
+            water_score=scores.water_score,
+            vegetation_score=scores.vegetation_score,
+            pollution_score=scores.pollution_score,
+            health_score=scores.health_score,
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        history = list(pool.map(_fetch_year, years))
+    history.sort(key=lambda pt: pt.year)
+
+    return grid_gdf, zone_metrics, history, satellite_tile_url
+
+
+def _latest_pass_meta(collection_id: str, aoi: ee.Geometry, start: str, end: str, label: str) -> SatellitePassInfo:
+    col = ee.ImageCollection(collection_id).filterBounds(aoi).filterDate(start, end)
+    count = int(col.size().getInfo() or 0)
+    if count == 0:
+        return SatellitePassInfo(sensor=label, latest_acquisition="No clear scenes in window", scenes_found=0)
+    latest_ts = col.sort("system:time_start", False).first().get("system:time_start").getInfo()
+    dt = datetime.fromtimestamp(float(latest_ts) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return SatellitePassInfo(sensor=label, latest_acquisition=dt, scenes_found=count)
+
+
+def fetch_live_detection(
+    lat: float,
+    lon: float,
+    radius_km: float = 3.0,
+    window_days: int = 30,
+) -> tuple[Any, list[SpectralMetrics], list[SpectralMetrics], list[SatellitePassInfo]]:
+    """Compare latest near-real-time GEE window against the same seasonal window one year ago."""
+    ok, msg = initialize_gee()
+    if not ok:
+        raise GEEUnavailableError(msg)
+
+    now = datetime.now(timezone.utc)
+    recent_end = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    recent_start = (now - timedelta(days=window_days)).strftime("%Y-%m-%d")
+
+    base_end = (now - timedelta(days=364)).strftime("%Y-%m-%d")
+    base_start = (now - timedelta(days=365 + window_days)).strftime("%Y-%m-%d")
+
+    grid_gdf = build_zone_grid(lat, lon, radius_km=radius_km)
+    aoi = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1200)
+    fc = _grid_to_ee_fc(grid_gdf)
+
+    passes = [
+        _latest_pass_meta("COPERNICUS/S2_SR_HARMONIZED", aoi, recent_start, recent_end, "Sentinel-2 SR"),
+        _latest_pass_meta("COPERNICUS/S5P/NRTI/L3_NO2", aoi, recent_start, recent_end, "Sentinel-5P NRTI"),
+        _latest_pass_meta("LANDSAT/LC09/C02/T1_L2", aoi, recent_start, recent_end, "Landsat 9 C2"),
+    ]
+
+    recent_stack = _combined_stack_range(aoi, recent_start, recent_end, use_nrti=True, max_cloud=55)
+    base_stack = _combined_stack_range(aoi, base_start, base_end, use_nrti=False, max_cloud=55)
+
+    recent_reduced = recent_stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=100).getInfo()
+    base_reduced = base_stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=100).getInfo()
+
+    recent_by_idx = {
+        int(f["properties"]["zone_index"]): _props_to_metrics(f.get("properties") or {})
+        for f in recent_reduced.get("features", [])
+    }
+    base_by_idx = {
+        int(f["properties"]["zone_index"]): _props_to_metrics(f.get("properties") or {})
+        for f in base_reduced.get("features", [])
+    }
+
+    recent_list = [recent_by_idx[i] for i in range(len(grid_gdf))]
+    base_list = [base_by_idx[i] for i in range(len(grid_gdf))]
+    return grid_gdf, recent_list, base_list, passes

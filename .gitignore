@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.postgres/
+backend/.venv/
+backend/.env
+backend/.tmp/
+backend/models/*.joblib
+**/__pycache__/
+__pycache__/
+*.pyc
+.pytest_cache/

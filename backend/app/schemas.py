@@ -1,0 +1,323 @@
+"""Pydantic schemas for PlanetIQ API requests and responses."""
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+from app.services.policy_research_service import PolicyResearchSummary
+
+StressLevel = Literal["green", "yellow", "red"]
+
+
+class ServiceStatus(BaseModel):
+    """Health status of a backend dependency."""
+
+    ready: bool
+    detail: str
+
+
+class HealthResponse(BaseModel):
+    """Overall system health including PostgreSQL+PostGIS and Google Earth Engine."""
+
+    status: str
+    database: ServiceStatus
+    earth_engine: ServiceStatus
+    ml_models: ServiceStatus
+
+
+class SearchResult(BaseModel):
+    """Global OpenStreetMap Nominatim location result."""
+
+    name: str
+    display_name: str
+    lat: float
+    lon: float
+    country: str = ""
+    category: str = ""
+    boundingbox: list[float] = Field(default_factory=list)
+
+
+class AnalyzeRequest(BaseModel):
+    """Request payload to analyze any location on Earth."""
+
+    name: str = Field(..., min_length=1, max_length=200)
+    display_name: str | None = None
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    radius_km: float = Field(default=3.0, ge=0.5, le=25.0)
+    year: int = Field(default=2025, ge=2015, le=2026)
+    force_refresh: bool = False
+
+
+class SpectralMetrics(BaseModel):
+    """Satellite spectral, 10m WorldCover land-cover ratios, and atmospheric measurements."""
+
+    ndvi: float
+    evi: float
+    ndwi: float
+    mndwi: float
+    lst_c: float
+    no2_umol_m2: float
+    so2_umol_m2: float
+    co_mmol_m2: float
+    aerosol_index: float
+    urban_fraction: float
+    tree_ratio_pct: float = 0.0
+    water_ratio_pct: float = 0.0
+    built_ratio_pct: float = 0.0
+    air_pollution_ratio_pct: float = 0.0
+    pm25: float = 0.0
+    pm10: float = 0.0
+    aqi: float = 0.0
+
+
+class ComponentScores(BaseModel):
+    """Normalized 0-100 environmental sub-scores and composite health score."""
+
+    health_score: int
+    stress_level: StressLevel
+    stress_label: str
+    water_score: int
+    vegetation_score: int
+    pollution_score: int
+
+
+class ZoneProperties(BaseModel):
+    """Attributes attached to each GeoJSON environmental zone polygon."""
+
+    id: int | None = None
+    zone_name: str
+    area_sq_km: float
+    health_score: int
+    stress_level: StressLevel
+    stress_label: str
+    water_score: int
+    vegetation_score: int
+    pollution_score: int
+    metrics: SpectralMetrics
+    reasons: list[str]
+
+
+class GeoJSONFeature(BaseModel):
+    """GeoJSON Polygon feature for MapLibre GL JS rendering."""
+
+    type: Literal["Feature"] = "Feature"
+    geometry: dict[str, Any]
+    properties: ZoneProperties
+
+
+class GeoJSONFeatureCollection(BaseModel):
+    """GeoJSON FeatureCollection of environmental stress zones."""
+
+    type: Literal["FeatureCollection"] = "FeatureCollection"
+    features: list[GeoJSONFeature]
+
+
+class OsmContext(BaseModel):
+    """OpenStreetMap nearby roads, water bodies, and green spaces."""
+
+    water_features: int
+    green_features: int
+    major_roads: int
+    buildings_sampled: int
+
+
+class HistoricalPoint(BaseModel):
+    """Single annual observation from Sentinel-2 / Landsat / Sentinel-5P."""
+
+    year: int
+    ndvi: float
+    evi: float
+    ndwi: float
+    mndwi: float
+    lst_c: float
+    no2_umol_m2: float
+    so2_umol_m2: float
+    co_mmol_m2: float
+    aerosol_index: float
+    urban_fraction: float
+    tree_ratio_pct: float = 0.0
+    water_ratio_pct: float = 0.0
+    built_ratio_pct: float = 0.0
+    air_temp_c: float = 0.0
+    rainfall_mm: float = 0.0
+    water_score: int
+    vegetation_score: int
+    pollution_score: int
+    health_score: int
+
+
+class RecommendationItem(BaseModel):
+    """Actionable AI environmental recommendation."""
+
+    category: Literal["Water", "Vegetation", "Air"]
+    priority: Literal["HIGH", "MEDIUM", "LOW"]
+    title: str
+    reason: str
+    action: str
+    intended_benefit: str
+
+
+class AlertItem(BaseModel):
+    """Detected environmental change alert."""
+
+    category: Literal["Water", "Vegetation", "Air"]
+    severity: Literal["High", "Moderate", "Informational"]
+    title: str
+    place: str
+    observed_date: str
+    description: str
+    delta_pct: float
+
+
+class AnalysisResponse(BaseModel):
+    """Complete environmental intelligence response for a selected location."""
+
+    location_id: int
+    name: str
+    display_name: str
+    country: str
+    lat: float
+    lon: float
+    observed_year: int
+    scores: ComponentScores
+    metrics: SpectralMetrics
+    reasons: list[str]
+    osm_context: OsmContext
+    zones: GeoJSONFeatureCollection
+    history: list[HistoricalPoint]
+    recommendations: list[RecommendationItem]
+    alerts: list[AlertItem]
+    satellite_tile_url: str = ""
+    data_source: str = "Google Earth Engine (Sentinel-2, ESA WorldCover 10m, Landsat, Sentinel-5P) + Open-Meteo AQ"
+
+
+class ForecastMetricDelta(BaseModel):
+    """Projected indicator delta for a future horizon and scenario."""
+
+    horizon_years: int
+    scenario: Literal["no_action", "sustainable_intervention"]
+    projected_health_score: int
+    projected_water_score: int
+    projected_vegetation_score: int
+    projected_pollution_score: int
+    vegetation_change_pct: float
+    water_change_pct: float
+    pollution_change_pct: float
+    lst_change_c: float
+    model_used: str = "XGBoost Regressor + Random Forest Classifier"
+
+
+class PredictionsResponse(BaseModel):
+    """2, 5, and 10-year scenario forecasts + live researched schemes/blogs for a location."""
+
+    location_name: str
+    baseline_year: int
+    baseline_scores: ComponentScores
+    forecasts: list[ForecastMetricDelta]
+    policy_research: PolicyResearchSummary | None = None
+
+
+class RankingItem(BaseModel):
+    """Priority-ranked location stored in PostgreSQL+PostGIS."""
+
+    location_id: int
+    name: str
+    display_name: str
+    country: str
+    lat: float
+    lon: float
+    health_score: int
+    stress_level: StressLevel
+    stress_label: str
+    water_score: int
+    vegetation_score: int
+    pollution_score: int
+    priority_rank: int
+
+
+class CompareResponse(BaseModel):
+    """Side-by-side comparison between two global locations."""
+
+    location_a: AnalysisResponse
+    location_b: AnalysisResponse
+
+
+class LiveDetectionRequest(BaseModel):
+    """Request payload for near-real-time satellite change detection."""
+
+    name: str = Field(..., min_length=1, max_length=200)
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    radius_km: float = Field(default=3.0, ge=0.5, le=25.0)
+    window_days: int = Field(default=30, ge=7, le=90)
+
+
+class SatellitePassInfo(BaseModel):
+    """Latest available satellite scene metadata from Google Earth Engine."""
+
+    sensor: str
+    latest_acquisition: str
+    scenes_found: int
+
+
+class LiveDeltaSummary(BaseModel):
+    """Recent window vs baseline window environmental delta."""
+
+    ndvi_recent: float
+    ndvi_baseline: float
+    ndvi_delta_pct: float
+    mndwi_recent: float
+    mndwi_baseline: float
+    mndwi_delta_pct: float
+    lst_recent_c: float
+    lst_baseline_c: float
+    lst_delta_c: float
+    no2_recent: float
+    no2_baseline: float
+    no2_delta_pct: float
+    aerosol_recent: float
+    aerosol_baseline: float
+
+
+class LiveHotspotProperties(BaseModel):
+    """Detected change attributes on a sub-zone polygon."""
+
+    zone_name: str
+    area_sq_km: float
+    anomaly_level: StressLevel
+    anomaly_label: str
+    ndvi_delta_pct: float
+    mndwi_delta_pct: float
+    lst_delta_c: float
+    no2_delta_pct: float
+    signals: list[str]
+
+
+class LiveHotspotFeature(BaseModel):
+    """GeoJSON Polygon feature representing a live change-detection hotspot."""
+
+    type: Literal["Feature"] = "Feature"
+    geometry: dict[str, Any]
+    properties: LiveHotspotProperties
+
+
+class LiveHotspotCollection(BaseModel):
+    """GeoJSON FeatureCollection of live change-detection hotspots."""
+
+    type: Literal["FeatureCollection"] = "FeatureCollection"
+    features: list[LiveHotspotFeature]
+
+
+class LiveDetectionResponse(BaseModel):
+    """Near-real-time satellite change detection report."""
+
+    location_name: str
+    lat: float
+    lon: float
+    scanned_at: str
+    window_days: int
+    overall_status: StressLevel
+    overall_label: str
+    passes: list[SatellitePassInfo]
+    deltas: LiveDeltaSummary
+    hotspots: LiveHotspotCollection
+    alerts: list[AlertItem]
+
