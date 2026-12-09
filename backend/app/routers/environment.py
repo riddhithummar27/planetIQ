@@ -45,10 +45,21 @@ from app.services.gee_service import (
     initialize_gee,
 )
 from app.services.live_detection import build_live_detection_report
-from app.services.ml_models import compute_pollution_burden_pct, model_suite
+from app.services.ml_models import (
+    compute_overall_health_score,
+    compute_pollution_burden_pct,
+    model_suite,
+    reconcile_land_cover_ratios,
+)
 from app.services.osm_service import fetch_osm_context, reverse_geocode, search_locations
 from app.services.policy_research_service import research_policies_and_blogs
 from app.services.recommendations import detect_alerts, generate_recommendations
+from app.services.scoring_engine import (
+    HistoricalYearRecord,
+    LandRatios,
+    PlanetIQReportData,
+    ScenarioProjection,
+)
 
 router = APIRouter(prefix="/api", tags=["planetiq"])
 
@@ -102,11 +113,13 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     _require_db()
     init_postgis_schema()
 
-    existing = find_location_near(db, req.lat, req.lon)
+    existing = find_location_near(db, req.lat, req.lon, radius_deg=0.0015)
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 3
+            meta.get("schema_version") == 4
+            and abs(existing.latitude - req.lat) < 0.0015
+            and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
             and int(meta.get("target_year", 0)) == req.year
         ):
@@ -199,8 +212,12 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     aoi_metrics.soil_wetness_index = soil_wet
     aoi_metrics.air_pollution_ratio_pct = compute_pollution_burden_pct(aoi_metrics)
     aoi_scores, aoi_reasons = model_suite.evaluate(aoi_metrics)
+    overall_health_score = compute_overall_health_score(
+        aoi_scores.water_score, aoi_scores.vegetation_score, aoi_scores.pollution_score
+    )
+    aoi_scores.health_score = overall_health_score
 
-    # Guarantee zero internal contradiction between Top AOI Summary and History[target_year]
+    # Single source of truth: synchronize History[target_year] with Top AOI Summary & exact overall_health_score
     for pt in history:
         if pt.year == req.year:
             pt.ndvi = aoi_metrics.ndvi
@@ -216,16 +233,17 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             pt.tree_ratio_pct = aoi_metrics.tree_ratio_pct
             pt.water_ratio_pct = aoi_metrics.water_ratio_pct
             pt.built_ratio_pct = aoi_metrics.built_ratio_pct
+            pt.other_ratio_pct = aoi_metrics.other_ratio_pct
             pt.water_score = aoi_scores.water_score
             pt.vegetation_score = aoi_scores.vegetation_score
             pt.pollution_score = aoi_scores.pollution_score
-            pt.health_score = aoi_scores.health_score
+            pt.health_score = overall_health_score
 
     recs = generate_recommendations(place_name, aoi_metrics, aoi_scores)
     alerts = detect_alerts(place_name, aoi_metrics, aoi_scores, history)
 
     analysis_meta = {
-        "schema_version": 3,
+        "schema_version": 4,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,
@@ -338,60 +356,60 @@ def export_report(
     a = build_analysis_response(db, loc)
     forecasts = model_suite.forecast(a.metrics, a.history, a.scores)
 
-    other_pct = round(max(0.0, 100.0 - a.metrics.tree_ratio_pct - a.metrics.water_ratio_pct - a.metrics.built_ratio_pct), 1)
-    if a.metrics.water_ratio_pct >= 65.0:
-        formula_line = (
-            f"0.55 x Water ({a.scores.water_score}) + 0.45 x Pollution ({a.scores.pollution_score}) "
-            f"= {a.scores.health_score}/100"
-        )
-    else:
-        raw_mean = (a.scores.water_score + a.scores.vegetation_score + a.scores.pollution_score) / 3.0
-        formula_line = (
-            f"Equal-weighted mean of Water ({a.scores.water_score}), Vegetation ({a.scores.vegetation_score}), "
-            f"and Pollution ({a.scores.pollution_score}) = {raw_mean:.1f} -> {a.scores.health_score}/100"
-        )
-
-    lines = [
-        "PlanetIQ — Global Environmental Intelligence Report (Research Prototype)",
-        "======================================================================",
-        f"Location: {a.display_name} ({a.lat:.4f}, {a.lon:.4f}) | AOI Extent: +/-{a.radius_km:.1f} km",
-        f"Observed Year: {a.observed_year} (AOI Spatial Mean across 25 equal sub-cells)",
-        f"Land Cover Source: {a.landcover_source}",
-        f"Air Quality Source: {a.metrics.aqi_source}",
-        f"Full Data Stack: {a.data_source}",
-        "",
-        f"Overall Environmental Health Score: {a.scores.health_score}/100 ({a.scores.stress_label} [{a.scores.stress_level.upper()}])",
-        f"  - 10m Dynamic World Land Ratios: Tree={a.metrics.tree_ratio_pct:.1f}% | Water={a.metrics.water_ratio_pct:.1f}% | Built-up={a.metrics.built_ratio_pct:.1f}% | Other (Crops/Bare/Grass)={other_pct:.1f}%",
-        f"  - Water Analysis Score:      {a.scores.water_score}/100 (NDWI={a.metrics.ndwi:.3f}, MNDWI={a.metrics.mndwi:.3f})",
-        f"  - Vegetation Analysis Score: {a.scores.vegetation_score}/100 (NDVI={a.metrics.ndvi:.3f}, EVI={a.metrics.evi:.3f}, LST={a.metrics.lst_c:.1f} C)",
-        f"  - Pollution Analysis Score:  {a.scores.pollution_score}/100 (PM2.5={a.metrics.pm25:.1f} ug/m3, US EPA AQI={a.metrics.us_epa_aqi:.0f}, India CPCB NAQI={a.metrics.india_cpcb_naqi:.0f}, EU EAQI={a.metrics.european_aqi:.0f}, S5P NO2={a.metrics.no2_umol_m2:.1f} umol/m2)",
-        f"  - Composite Score Formula:   {formula_line}",
-        "",
-        "Key Classification Reasons:",
-        *[f"  * {r}" for r in a.reasons],
-        "",
-        "Historical Observations (Consistent AOI Spatial Extent & Annual Dynamic World 10m):",
-        f"  * Note: 2020-2024 pollution sub-scores use Sentinel-5P TROPOMI columns only; {a.observed_year} incorporates ground-level CAMS PM2.5/PM10.",
-        *[
-            f"  * {h.year}: Health={h.health_score}/100, NDVI={h.ndvi:.3f}, MNDWI={h.mndwi:.3f}, Tree={h.tree_ratio_pct:.1f}%, Water={h.water_ratio_pct:.1f}%, LST={h.lst_c:.1f} C, NO2={h.no2_umol_m2:.1f} umol/m2"
+    tree_pct, water_pct, built_pct, other_pct = reconcile_land_cover_ratios(
+        a.metrics.tree_ratio_pct, a.metrics.water_ratio_pct, a.metrics.built_ratio_pct
+    )
+    validated_report = PlanetIQReportData(
+        location_name=a.display_name,
+        latitude=a.lat,
+        longitude=a.lon,
+        aoi_radius_km=a.radius_km,
+        observed_year=a.observed_year,
+        land_ratios=LandRatios(
+            tree_pct=tree_pct,
+            water_pct=water_pct,
+            built_up_pct=built_pct,
+            other_pct=other_pct,
+        ),
+        ndwi=a.metrics.ndwi,
+        mndwi=a.metrics.mndwi,
+        ndvi=a.metrics.ndvi,
+        evi=a.metrics.evi,
+        lst_c=a.metrics.lst_c,
+        pm25_ug_m3=a.metrics.pm25,
+        no2_umol_m2=a.metrics.no2_umol_m2,
+        water_score=a.scores.water_score,
+        vegetation_score=a.scores.vegetation_score,
+        pollution_score=a.scores.pollution_score,
+        history=[
+            HistoricalYearRecord(
+                year=h.year,
+                health_score=h.health_score,
+                ndvi=h.ndvi,
+                mndwi=h.mndwi,
+                tree_pct=h.tree_ratio_pct,
+                water_pct=h.water_ratio_pct,
+                lst_c=h.lst_c,
+                no2_umol_m2=h.no2_umol_m2,
+            )
             for h in a.history
         ],
-        "",
-        "Future Scenario Projections (Annualized Trend & Intervention Sensitivity Model):",
-        *[
-            f"  * {f.horizon_years}y ({f.scenario}): Health={f.projected_health_score}/100, Veg={f.vegetation_change_pct:+.1f}%, Water={f.water_change_pct:+.1f}%, Air={f.pollution_change_pct:+.1f}%"
+        projections=[
+            ScenarioProjection(
+                horizon_years=f.horizon_years,  # type: ignore[arg-type]
+                scenario=f.scenario,
+                health_score=f.projected_health_score,
+                veg_delta_pct=f.vegetation_change_pct,
+                water_delta_pct=f.water_change_pct,
+                air_delta_pct=f.pollution_change_pct,
+            )
             for f in forecasts
+            if f.horizon_years in (2, 5, 10)
         ],
-        "",
-        "AI Environmental Recommendations:",
-        *[f"  * [{r.priority} - {r.category}] {r.title}: {r.action}" for r in a.recommendations],
-        "",
-        "Methodology & Prototype Disclaimer:",
-        "  * PlanetIQ is a citizen/research environmental intelligence platform (not an official regulatory agency or commercial PlanetiQ GNSS-RO).",
-        "  * Satellite indices & 10m Dynamic World ratios represent spatial averages over the selected AOI; CAMS modeled air quality covers ~0.4 deg grids unless a physical WAQI/OpenAQ ground station is configured.",
-    ]
+    )
+    rec_lines = [f"[{r.priority} - {r.category}] {r.title}: {r.action}" for r in a.recommendations]
     return PlainTextResponse(
-        content="\n".join(lines),
+        content=validated_report.render_report(recommendations=rec_lines),
         headers={"Content-Disposition": f'attachment; filename="planetiq-{a.name.lower().replace(" ", "-")}.txt"'},
     )
 

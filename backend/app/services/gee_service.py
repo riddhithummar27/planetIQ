@@ -6,7 +6,7 @@ import ee
 from app.config import settings
 from app.schemas import HistoricalPoint, SatellitePassInfo, SpectralMetrics
 from app.services.geospatial import build_zone_grid
-from app.services.ml_models import model_suite
+from app.services.ml_models import model_suite, reconcile_land_cover_ratios
 
 
 class GEEUnavailableError(RuntimeError):
@@ -174,10 +174,11 @@ def _props_to_metrics(props: dict[str, Any]) -> SpectralMetrics:
         return float(val) if val is not None else default
 
     ndbi = f("ndbi", 0.0)
-    built_pct = max(0.0, min(100.0, f("built_ratio_pct", max(2.0, min(98.0, (ndbi + 0.35) / 0.70 * 100.0)))))
-    tree_pct = max(0.0, min(100.0, f("tree_ratio_pct", 0.0)))
-    water_pct = max(0.0, min(100.0, f("water_ratio_pct", 0.0)))
-    urban_fraction = max(0.02, min(0.98, built_pct / 100.0 if built_pct > 0 else (ndbi + 0.35) / 0.70))
+    raw_built = max(0.0, min(100.0, f("built_ratio_pct", max(2.0, min(98.0, (ndbi + 0.35) / 0.70 * 100.0)))))
+    raw_tree = max(0.0, min(100.0, f("tree_ratio_pct", 0.0)))
+    raw_water = max(0.0, min(100.0, f("water_ratio_pct", 0.0)))
+    tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(raw_tree, raw_water, raw_built)
+    urban_fraction = max(0.02, min(0.98, built_r / 100.0 if built_r > 0 else (ndbi + 0.35) / 0.70))
     return SpectralMetrics(
         ndvi=round(f("ndvi", 0.25), 4),
         evi=round(f("evi", 0.20), 4),
@@ -189,9 +190,10 @@ def _props_to_metrics(props: dict[str, Any]) -> SpectralMetrics:
         co_mmol_m2=round(max(0.0, f("co_mmol_m2", 26.0)), 2),
         aerosol_index=round(f("aerosol_index", 0.2), 3),
         urban_fraction=round(urban_fraction, 3),
-        tree_ratio_pct=round(tree_pct, 1),
-        water_ratio_pct=round(water_pct, 1),
-        built_ratio_pct=round(built_pct, 1),
+        tree_ratio_pct=tree_r,
+        water_ratio_pct=water_r,
+        built_ratio_pct=built_r,
+        other_ratio_pct=other_r,
     )
 
 
@@ -212,7 +214,9 @@ def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMet
     """Compute exact spatial average SpectralMetrics across all equal-area grid cells."""
     n = max(1, len(zone_metrics))
     avg = lambda attr: sum(float(getattr(m, attr)) for m in zone_metrics) / n
-    built_pct = round(avg("built_ratio_pct"), 1)
+    tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(
+        avg("tree_ratio_pct"), avg("water_ratio_pct"), avg("built_ratio_pct")
+    )
     return SpectralMetrics(
         ndvi=round(avg("ndvi"), 4),
         evi=round(avg("evi"), 4),
@@ -224,9 +228,10 @@ def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMet
         co_mmol_m2=round(avg("co_mmol_m2"), 2),
         aerosol_index=round(avg("aerosol_index"), 3),
         urban_fraction=round(max(0.02, min(0.98, avg("urban_fraction"))), 3),
-        tree_ratio_pct=round(avg("tree_ratio_pct"), 1),
-        water_ratio_pct=round(avg("water_ratio_pct"), 1),
-        built_ratio_pct=built_pct,
+        tree_ratio_pct=tree_r,
+        water_ratio_pct=water_r,
+        built_ratio_pct=built_r,
+        other_ratio_pct=other_r,
     )
 
 
@@ -296,6 +301,7 @@ def fetch_location_satellite_data(
             tree_ratio_pct=m.tree_ratio_pct,
             water_ratio_pct=m.water_ratio_pct,
             built_ratio_pct=m.built_ratio_pct,
+            other_ratio_pct=m.other_ratio_pct,
             water_score=scores.water_score,
             vegetation_score=scores.vegetation_score,
             pollution_score=scores.pollution_score,
@@ -322,6 +328,7 @@ def fetch_location_satellite_data(
             tree_ratio_pct=aoi_target_metrics.tree_ratio_pct,
             water_ratio_pct=aoi_target_metrics.water_ratio_pct,
             built_ratio_pct=aoi_target_metrics.built_ratio_pct,
+            other_ratio_pct=aoi_target_metrics.other_ratio_pct,
             water_score=target_scores.water_score,
             vegetation_score=target_scores.vegetation_score,
             pollution_score=target_scores.pollution_score,

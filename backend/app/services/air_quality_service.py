@@ -14,6 +14,8 @@ def _piecewise_aqi(val: float, breakpoints: list[tuple[float, float, int, int]])
     v = max(0.0, float(val))
     for bp_lo, bp_hi, i_lo, i_hi in breakpoints:
         if v <= bp_hi:
+            if v < bp_lo:
+                v = bp_lo
             span = max(1e-9, bp_hi - bp_lo)
             return ((i_hi - i_lo) / span) * (v - bp_lo) + i_lo
     return float(breakpoints[-1][3])
@@ -27,34 +29,36 @@ def compute_us_epa_aqi(
     co_ugm3: float = 0.0,
 ) -> float:
     """Compute official US EPA AQI (0-500) using 2024 PM2.5, PM10, NO2, SO2, and CO breakpoints."""
-    # US EPA 2024 PM2.5 breakpoints (ug/m3)
+    # US EPA 2024 PM2.5 rule truncates to 0.1 ug/m3 prior to lookup
+    pm25_trunc = math.floor(max(0.0, float(pm2_5)) * 10.0 + 1e-9) / 10.0
     pm25_bp = [
         (0.0, 9.0, 0, 50),
-        (9.0, 35.4, 51, 100),
-        (35.4, 55.4, 101, 150),
-        (55.4, 125.4, 151, 200),
-        (125.4, 225.4, 201, 300),
-        (225.4, 325.4, 301, 500),
+        (9.1, 35.4, 51, 100),
+        (35.5, 55.4, 101, 150),
+        (55.5, 125.4, 151, 200),
+        (125.5, 225.4, 201, 300),
+        (225.5, 325.4, 301, 500),
     ]
+    pm10_trunc = math.floor(max(0.0, float(pm10)))
     pm10_bp = [
         (0.0, 54.0, 0, 50),
-        (54.0, 154.0, 51, 100),
-        (154.0, 254.0, 101, 150),
-        (254.0, 354.0, 151, 200),
-        (354.0, 424.0, 201, 300),
-        (424.0, 604.0, 301, 500),
+        (55.0, 154.0, 51, 100),
+        (155.0, 254.0, 101, 150),
+        (255.0, 354.0, 151, 200),
+        (355.0, 424.0, 201, 300),
+        (425.0, 604.0, 301, 500),
     ]
     # Convert ug/m3 at standard pressure/temp: NO2 ppb ~= ugm3/1.88, SO2 ppb ~= ugm3/2.62, CO ppm ~= ugm3/1145
     no2_ppb = max(0.0, no2_ugm3 / 1.88)
     so2_ppb = max(0.0, so2_ugm3 / 2.62)
     co_ppm = max(0.0, co_ugm3 / 1145.0)
-    no2_bp = [(0.0, 53.0, 0, 50), (53.0, 100.0, 51, 100), (100.0, 360.0, 101, 150), (360.0, 649.0, 151, 200)]
-    so2_bp = [(0.0, 35.0, 0, 50), (35.0, 75.0, 51, 100), (75.0, 185.0, 101, 150), (185.0, 304.0, 151, 200)]
-    co_bp = [(0.0, 4.4, 0, 50), (4.4, 9.4, 51, 100), (9.4, 12.4, 101, 150), (12.4, 15.4, 151, 200)]
+    no2_bp = [(0.0, 53.0, 0, 50), (54.0, 100.0, 51, 100), (101.0, 360.0, 101, 150), (361.0, 649.0, 151, 200)]
+    so2_bp = [(0.0, 35.0, 0, 50), (36.0, 75.0, 51, 100), (76.0, 185.0, 101, 150), (186.0, 304.0, 151, 200)]
+    co_bp = [(0.0, 4.4, 0, 50), (4.5, 9.4, 51, 100), (9.5, 12.4, 101, 150), (12.5, 15.4, 151, 200)]
 
     sub_indices = [
-        _piecewise_aqi(pm2_5, pm25_bp),
-        _piecewise_aqi(pm10, pm10_bp),
+        _piecewise_aqi(pm25_trunc, pm25_bp),
+        _piecewise_aqi(pm10_trunc, pm10_bp),
         _piecewise_aqi(no2_ppb, no2_bp),
         _piecewise_aqi(so2_ppb, so2_bp),
         _piecewise_aqi(co_ppm, co_bp),

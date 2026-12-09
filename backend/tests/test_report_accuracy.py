@@ -1,0 +1,237 @@
+"""Comprehensive pytest suite verifying mathematical, scientific, and geographical accuracy of PlanetIQ reports."""
+import pytest
+from app.schemas import HistoricalPoint, SpectralMetrics
+from app.services.air_quality_service import (
+    compute_eu_eaqi,
+    compute_india_cpcb_naqi,
+    compute_us_epa_aqi,
+)
+from app.services.gee_service import compute_aoi_mean_metrics
+from app.services.geospatial import build_zone_grid
+from app.services.ml_models import (
+    compute_overall_health_score,
+    model_suite,
+    reconcile_land_cover_ratios,
+)
+from app.services.scoring_engine import (
+    HistoricalYearRecord,
+    LandRatios,
+    PlanetIQReportData,
+    calc_eu_eaqi_pm25,
+    calc_india_cpcb_pm25,
+    calc_us_epa_pm25,
+)
+
+
+def test_exact_aoi_grid_centering_around_input_coordinates():
+    target_lat, target_lon = 21.2147, 72.8887
+    gdf = build_zone_grid(target_lat, target_lon, radius_km=1.0, grid_size=5)
+    assert len(gdf) == 25
+    bounds = gdf.total_bounds  # minx, miny, maxx, maxy
+    center_lon = (bounds[0] + bounds[2]) / 2.0
+    center_lat = (bounds[1] + bounds[3]) / 2.0
+    assert center_lat == pytest.approx(target_lat, abs=1e-6)
+    assert center_lon == pytest.approx(target_lon, abs=1e-6)
+
+
+def test_deterministic_aqi_piecewise_linear_functions():
+    # Exact PM2.5 = 59.7 ug/m3 verification
+    assert compute_us_epa_aqi(pm2_5=59.7) == 154.0
+    assert compute_india_cpcb_naqi(pm2_5=59.7) == 100.0
+    eu_val = compute_eu_eaqi(pm2_5=59.7)
+    assert 85.0 <= eu_val <= 88.0
+    assert eu_val == 88.0
+
+    # Additional boundary verifications
+    assert compute_us_epa_aqi(pm2_5=9.0) == 50.0
+    assert compute_us_epa_aqi(pm2_5=55.5) == 151.0
+    assert compute_india_cpcb_naqi(pm2_5=30.0) == 50.0
+    assert compute_india_cpcb_naqi(pm2_5=62.4) == pytest.approx(109.0, abs=3.0)
+    assert compute_eu_eaqi(pm2_5=10.0) == 20.0
+
+
+@pytest.mark.parametrize(
+    "tree_in,water_in,built_in",
+    [
+        (12.1, 0.1, 61.3),
+        (0.3, 0.0, 95.1),
+        (33.34, 33.34, 33.34),
+        (60.0, 30.0, 20.0),
+        (0.0, 0.0, 0.0),
+        (99.96, 0.06, 0.06),
+    ],
+)
+def test_dynamic_world_land_ratios_sum_to_100_percent(tree_in: float, water_in: float, built_in: float):
+    tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(tree_in, water_in, built_in)
+    assert tree_r >= 0.0 and water_r >= 0.0 and built_r >= 0.0 and other_r >= 0.0
+    assert round(tree_r + water_r + built_r + other_r, 1) == 100.0
+
+
+def test_single_source_composite_scoring_and_summary_history_equality():
+    cells = [
+        SpectralMetrics(
+            ndvi=0.297, evi=0.167, ndwi=-0.351, mndwi=-0.358, lst_c=36.1,
+            no2_umol_m2=61.7, so2_umol_m2=40.0, co_mmol_m2=26.0, aerosol_index=0.2,
+            urban_fraction=0.613, tree_ratio_pct=12.1, water_ratio_pct=0.1, built_ratio_pct=61.3,
+            other_ratio_pct=26.5, pm25=59.7, pm10=92.0, aqi=154.0,
+            us_epa_aqi=154.0, india_cpcb_naqi=100.0, european_aqi=88.0,
+        ),
+        SpectralMetrics(
+            ndvi=0.297, evi=0.167, ndwi=-0.351, mndwi=-0.358, lst_c=36.1,
+            no2_umol_m2=61.7, so2_umol_m2=40.0, co_mmol_m2=26.0, aerosol_index=0.2,
+            urban_fraction=0.613, tree_ratio_pct=12.1, water_ratio_pct=0.1, built_ratio_pct=61.3,
+            other_ratio_pct=26.5, pm25=59.7, pm10=92.0, aqi=154.0,
+            us_epa_aqi=154.0, india_cpcb_naqi=100.0, european_aqi=88.0,
+        ),
+    ]
+    aoi_m = compute_aoi_mean_metrics(cells)
+    aoi_m.pm25 = 59.7
+    aoi_m.pm10 = 92.0
+    aoi_m.us_epa_aqi = compute_us_epa_aqi(59.7, 92.0)
+    aoi_m.india_cpcb_naqi = compute_india_cpcb_naqi(59.7, 92.0)
+    aoi_m.european_aqi = compute_eu_eaqi(59.7, 92.0)
+    aoi_m.aqi = aoi_m.us_epa_aqi
+
+    scores, _ = model_suite.evaluate(aoi_m)
+    overall_health = compute_overall_health_score(
+        scores.water_score, scores.vegetation_score, scores.pollution_score
+    )
+    assert scores.health_score == overall_health
+    assert overall_health == round((scores.water_score + scores.vegetation_score + scores.pollution_score) / 3.0)
+
+    # Simulate 2025 HistoricalPoint synchronized from single source of truth
+    hist_2025 = HistoricalPoint(
+        year=2025,
+        ndvi=aoi_m.ndvi,
+        evi=aoi_m.evi,
+        ndwi=aoi_m.ndwi,
+        mndwi=aoi_m.mndwi,
+        lst_c=aoi_m.lst_c,
+        no2_umol_m2=aoi_m.no2_umol_m2,
+        so2_umol_m2=aoi_m.so2_umol_m2,
+        co_mmol_m2=aoi_m.co_mmol_m2,
+        aerosol_index=aoi_m.aerosol_index,
+        urban_fraction=aoi_m.urban_fraction,
+        tree_ratio_pct=aoi_m.tree_ratio_pct,
+        water_ratio_pct=aoi_m.water_ratio_pct,
+        built_ratio_pct=aoi_m.built_ratio_pct,
+        other_ratio_pct=aoi_m.other_ratio_pct,
+        water_score=scores.water_score,
+        vegetation_score=scores.vegetation_score,
+        pollution_score=scores.pollution_score,
+        health_score=overall_health,
+    )
+    assert hist_2025.health_score == scores.health_score
+    assert round(hist_2025.tree_ratio_pct + hist_2025.water_ratio_pct + hist_2025.built_ratio_pct + hist_2025.other_ratio_pct, 1) == 100.0
+
+
+@pytest.mark.parametrize("urban_frac,ndvi,pm25", [(0.85, 0.16, 62.0), (0.50, 0.35, 30.0), (0.15, 0.68, 10.0)])
+def test_scenario_projections_anchored_and_monotonic(urban_frac: float, ndvi: float, pm25: float):
+    m = SpectralMetrics(
+        ndvi=ndvi, evi=ndvi * 0.7, ndwi=-0.2, mndwi=-0.25, lst_c=33.0,
+        no2_umol_m2=55.0, so2_umol_m2=35.0, co_mmol_m2=25.0, aerosol_index=0.2,
+        urban_fraction=urban_frac, tree_ratio_pct=20.0, water_ratio_pct=2.0, built_ratio_pct=urban_frac * 100,
+        pm25=pm25, pm10=pm25 * 1.5, aqi=compute_us_epa_aqi(pm25),
+        us_epa_aqi=compute_us_epa_aqi(pm25), india_cpcb_naqi=compute_india_cpcb_naqi(pm25),
+        european_aqi=compute_eu_eaqi(pm25),
+    )
+    baseline, _ = model_suite.evaluate(m)
+    forecasts = model_suite.forecast(m, [], baseline)
+    assert len(forecasts) == 6
+    assert all(f.model_used == "Annualized Trend & Intervention Sensitivity Model" for f in forecasts)
+
+    no_action = {f.horizon_years: f for f in forecasts if f.scenario == "no_action"}
+    interv = {f.horizon_years: f for f in forecasts if f.scenario == "sustainable_intervention"}
+
+    # Strict monotonic decline under no_action (when above floor 5)
+    assert no_action[2].projected_health_score < baseline.health_score
+    assert no_action[5].projected_health_score <= no_action[2].projected_health_score
+    assert no_action[10].projected_health_score <= no_action[5].projected_health_score
+    for h in (2, 5, 10):
+        assert no_action[h].vegetation_change_pct < 0
+        assert no_action[h].water_change_pct < 0
+        assert no_action[h].pollution_change_pct > 0
+
+    # Strict monotonic non-decreasing improvement under sustainable_intervention
+    assert interv[2].projected_health_score >= baseline.health_score
+    assert interv[5].projected_health_score >= interv[2].projected_health_score
+    assert interv[10].projected_health_score >= interv[5].projected_health_score
+
+
+def test_dynamic_conditional_classification_reasons():
+    # Case 1: Low water (< 5%) -> must say "Low surface water share"
+    dry_m = SpectralMetrics(
+        ndvi=0.20, evi=0.14, ndwi=-0.30, mndwi=-0.32, lst_c=35.0,
+        no2_umol_m2=60.0, so2_umol_m2=40.0, co_mmol_m2=25.0, aerosol_index=0.2,
+        urban_fraction=0.7, tree_ratio_pct=5.0, water_ratio_pct=1.2, built_ratio_pct=70.0,
+        pm25=50.0, aqi=137.0, us_epa_aqi=137.0, india_cpcb_naqi=84.0, european_aqi=80.0,
+    )
+    _, dry_reasons = model_suite.evaluate(dry_m)
+    assert any("Low surface water share" in r for r in dry_reasons)
+
+    # Case 2: Riverfront / lakefront (>= 15% water, even with negative regional MNDWI) -> never "Low surface water"
+    river_m = SpectralMetrics(
+        ndvi=0.28, evi=0.20, ndwi=-0.10, mndwi=-0.14, lst_c=31.0,
+        no2_umol_m2=55.0, so2_umol_m2=35.0, co_mmol_m2=24.0, aerosol_index=0.1,
+        urban_fraction=0.45, tree_ratio_pct=14.0, water_ratio_pct=22.4, built_ratio_pct=45.0,
+        pm25=40.0, aqi=112.0, us_epa_aqi=112.0, india_cpcb_naqi=67.0, european_aqi=72.0,
+    )
+    _, river_reasons = model_suite.evaluate(river_m)
+    assert any("Significant surface water presence" in r for r in river_reasons)
+    assert not any("Low surface water share" in r for r in river_reasons)
+
+
+def test_aqi_formulas_for_59_7():
+    assert calc_us_epa_pm25(59.7) == 154
+    assert calc_india_cpcb_pm25(59.7) == 100
+    assert calc_eu_eaqi_pm25(59.7) == 88
+
+
+def test_land_ratios_auto_sum_100():
+    lr = LandRatios(tree_pct=9.6, water_pct=21.2, built_up_pct=65.5)
+    assert lr.other_pct == 3.7
+    assert round(lr.tree_pct + lr.water_pct + lr.built_up_pct + lr.other_pct, 1) == 100.0
+
+
+def test_report_single_source_of_truth_and_monotonicity():
+    report = PlanetIQReportData(
+        location_name="Sarthana / Tapi Riverfront Corridor, Surat, Gujarat, India",
+        latitude=21.2373,
+        longitude=72.9012,
+        land_ratios=LandRatios(tree_pct=9.6, water_pct=21.2, built_up_pct=65.5),
+        ndwi=-0.212,
+        mndwi=-0.196,
+        ndvi=0.204,
+        evi=0.127,
+        lst_c=33.1,
+        pm25_ug_m3=59.7,
+        no2_umol_m2=68.2,
+        water_score=47,
+        vegetation_score=31,
+        pollution_score=36,
+        history=[
+            HistoricalYearRecord(
+                year=2024, health_score=40, ndvi=0.220, mndwi=-0.211, tree_pct=10.4, water_pct=21.1, lst_c=35.0, no2_umol_m2=64.7
+            ),
+            HistoricalYearRecord(
+                year=2025, health_score=99, ndvi=0.204, mndwi=-0.196, tree_pct=9.6, water_pct=21.2, lst_c=33.1, no2_umol_m2=68.2
+            ),
+        ],
+    )
+    # Overall score matches rounded mean of (47, 31, 36) = 38
+    assert report.overall_health_score == 38
+
+    # 2025 history row automatically reconciled to 38
+    row_2025 = next(r for r in report.history if r.year == 2025)
+    assert row_2025.health_score == 38
+
+    # Projections are strictly monotonic from baseline 38
+    for p in report.projections:
+        if p.scenario == "no_action":
+            assert p.health_score < report.overall_health_score
+        else:
+            assert p.health_score > report.overall_health_score
+
+    rendered = report.render_report()
+    assert "High impervious built-up share (65.5%) offsets riverfront/surface water presence (21.2%, composite MNDWI -0.20)" in rendered
+    assert "Composite Score Formula:   Equal-weighted mean of Water (47), Vegetation (31), and Pollution (36) = 38.0 -> 38/100" in rendered

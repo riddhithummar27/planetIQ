@@ -53,6 +53,7 @@ export interface SpectralMetrics {
   tree_ratio_pct: number
   water_ratio_pct: number
   built_ratio_pct: number
+  other_ratio_pct?: number
   air_pollution_ratio_pct: number
   pm25: number
   pm10: number
@@ -124,6 +125,7 @@ export interface HistoricalPoint {
   tree_ratio_pct?: number
   water_ratio_pct?: number
   built_ratio_pct?: number
+  other_ratio_pct?: number
   air_temp_c?: number
   rainfall_mm?: number
   water_score: number

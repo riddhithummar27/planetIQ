@@ -99,7 +99,9 @@ function buildStressVerdictSummary(
     } else if (scores.vegetation_score >= 68) {
       positives.push(`healthy tree canopy (${metrics.tree_ratio_pct.toFixed(1)}%)`)
     }
-    if (scores.water_score < 50) {
+    if (metrics.water_ratio_pct >= 15) {
+      positives.push(`significant surface water presence (${metrics.water_ratio_pct.toFixed(1)}%)`)
+    } else if (metrics.water_ratio_pct < 5 && scores.water_score < 50) {
       stressors.push(`low surface water (${metrics.water_ratio_pct.toFixed(1)}%)`)
     } else if (scores.water_score >= 68) {
       positives.push(`adequate water availability (${metrics.water_ratio_pct.toFixed(1)}%)`)
@@ -1182,10 +1184,7 @@ function App() {
                       )}
                       <div className="score-foot">
                         <span>
-                          {(activeMetrics?.water_ratio_pct ?? 0) >= 65
-                            ? `Formula: 0.55×Water (${activeScores.water_score}) + 0.45×Pollution (${activeScores.pollution_score}) = ${activeScores.health_score}/100`
-                            : `Formula: (Water ${activeScores.water_score} + Vegetation ${activeScores.vegetation_score} + Pollution ${activeScores.pollution_score}) / 3 = ${activeScores.health_score}/100`}{' '}
-                          · {analysis?.data_source} · Research decision-support prototype.
+                          Formula: (Water {activeScores.water_score} + Vegetation {activeScores.vegetation_score} + Pollution {activeScores.pollution_score}) / 3 = {activeScores.health_score}/100 · {analysis?.data_source} · Research decision-support prototype.
                         </span>
                       </div>
                     </div>
@@ -1869,7 +1868,7 @@ function App() {
                       )}
                       <div className="forecast-caveat">
                         <CircleHelp size={14} />
-                        <span><b>Model:</b> {activeForecast?.model_used ?? 'Annualized Trend & Intervention Sensitivity + XGBoost Baseline'}. Compares non-linear drift continuation against tree planting, water conservation, and emission controls.</span>
+                        <span><b>Model:</b> {activeForecast?.model_used ?? 'Annualized Trend & Intervention Sensitivity Model'}. Compares non-linear drift continuation against tree planting, water conservation, and emission controls.</span>
                       </div>
 
                       {predictions?.policy_research && (

@@ -5,6 +5,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from app.db.models import Alert, EnvironmentalZone, Location, Observation, Recommendation
 from app.services.air_quality_service import _epa_category, compute_eu_eaqi, compute_india_cpcb_naqi, compute_us_epa_aqi
+from app.services.ml_models import reconcile_land_cover_ratios
 from app.schemas import (
     AlertItem,
     AnalysisResponse,
@@ -28,8 +29,8 @@ def _stress_label(level: str) -> str:
     }.get(level, "Moderate environmental stress")
 
 
-def find_location_near(db: Session, lat: float, lon: float, radius_deg: float = 0.015) -> Location | None:
-    """Find an already-analyzed location within radius_deg using PostGIS ST_DWithin."""
+def find_location_near(db: Session, lat: float, lon: float, radius_deg: float = 0.0015) -> Location | None:
+    """Find an already-analyzed location strictly matching (lat, lon) within ~160m using PostGIS ST_DWithin."""
     target = from_shape(Point(lon, lat), srid=4326)
     stmt = (
         select(Location)
@@ -50,6 +51,9 @@ def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
     us_epa = compute_us_epa_aqi(row.pm25, row.pm10) if row.pm25 > 0 else float(row.aqi or 0.0)
     cpcb = compute_india_cpcb_naqi(row.pm25, row.pm10) if row.pm25 > 0 else 0.0
     eu_eaqi = compute_eu_eaqi(row.pm25, row.pm10) if row.pm25 > 0 else 0.0
+    tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(
+        row.tree_ratio_pct, row.water_ratio_pct, row.built_ratio_pct
+    )
     return SpectralMetrics(
         ndvi=row.ndvi,
         evi=row.evi,
@@ -61,9 +65,10 @@ def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
         co_mmol_m2=row.co_mmol_m2,
         aerosol_index=row.aerosol_index,
         urban_fraction=row.urban_fraction,
-        tree_ratio_pct=row.tree_ratio_pct,
-        water_ratio_pct=row.water_ratio_pct,
-        built_ratio_pct=row.built_ratio_pct,
+        tree_ratio_pct=tree_r,
+        water_ratio_pct=water_r,
+        built_ratio_pct=built_r,
+        other_ratio_pct=other_r,
         air_pollution_ratio_pct=row.air_pollution_ratio_pct,
         pm25=row.pm25,
         pm10=row.pm10,
@@ -272,31 +277,38 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
         reasons = list(central.reasons or [])
         radius_km = 3.0
 
-    history = [
-        HistoricalPoint(
-            year=o.year,
-            ndvi=o.ndvi,
-            evi=o.evi,
-            ndwi=o.ndwi,
-            mndwi=o.mndwi,
-            lst_c=o.lst_c,
-            no2_umol_m2=o.no2_umol_m2,
-            so2_umol_m2=o.so2_umol_m2,
-            co_mmol_m2=o.co_mmol_m2,
-            aerosol_index=o.aerosol_index,
-            urban_fraction=o.urban_fraction,
-            tree_ratio_pct=round(float(o.tree_ratio_pct), 1) if o.tree_ratio_pct is not None else 0.0,
-            water_ratio_pct=round(float(o.water_ratio_pct), 1) if o.water_ratio_pct is not None else 0.0,
-            built_ratio_pct=round(float(o.built_ratio_pct), 1) if o.built_ratio_pct is not None else round(max(2.0, min(96.0, o.urban_fraction * 100.0)), 1),
-            air_temp_c=o.air_temp_c or 0.0,
-            rainfall_mm=o.rainfall_mm or 0.0,
-            water_score=o.water_score,
-            vegetation_score=o.vegetation_score,
-            pollution_score=o.pollution_score,
-            health_score=o.health_score,
+    history = []
+    for o in obs_rows:
+        t_r, w_r, b_r, o_r = reconcile_land_cover_ratios(
+            o.tree_ratio_pct if o.tree_ratio_pct is not None else 0.0,
+            o.water_ratio_pct if o.water_ratio_pct is not None else 0.0,
+            o.built_ratio_pct if o.built_ratio_pct is not None else max(2.0, min(96.0, o.urban_fraction * 100.0)),
         )
-        for o in obs_rows
-    ]
+        history.append(
+            HistoricalPoint(
+                year=o.year,
+                ndvi=o.ndvi,
+                evi=o.evi,
+                ndwi=o.ndwi,
+                mndwi=o.mndwi,
+                lst_c=o.lst_c,
+                no2_umol_m2=o.no2_umol_m2,
+                so2_umol_m2=o.so2_umol_m2,
+                co_mmol_m2=o.co_mmol_m2,
+                aerosol_index=o.aerosol_index,
+                urban_fraction=o.urban_fraction,
+                tree_ratio_pct=t_r,
+                water_ratio_pct=w_r,
+                built_ratio_pct=b_r,
+                other_ratio_pct=o_r,
+                air_temp_c=o.air_temp_c or 0.0,
+                rainfall_mm=o.rainfall_mm or 0.0,
+                water_score=o.water_score,
+                vegetation_score=o.vegetation_score,
+                pollution_score=o.pollution_score,
+                health_score=o.health_score,
+            )
+        )
 
     return AnalysisResponse(
         location_id=loc.id,

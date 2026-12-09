@@ -39,7 +39,7 @@ async def search_locations(query: str, limit: int = 8) -> list[SearchResult]:
 async def reverse_geocode(lat: float, lon: float) -> SearchResult:
     """Resolve clicked map coordinates to a human-readable OSM place name with BigDataCloud fallback."""
     headers = {"User-Agent": settings.nominatim_user_agent, "Accept-Language": "en"}
-    for zoom in (14, 12):
+    for zoom in (16, 14, 12):
         try:
             params = {"lat": lat, "lon": lon, "format": "jsonv2", "addressdetails": 1, "zoom": zoom}
             async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:

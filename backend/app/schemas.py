@@ -62,6 +62,8 @@ class SpectralMetrics(BaseModel):
     tree_ratio_pct: float = 0.0
     water_ratio_pct: float = 0.0
     built_ratio_pct: float = 0.0
+    other_ratio_pct: float = 0.0
+    other_ratio_pct: float = 0.0
     air_pollution_ratio_pct: float = 0.0
     pm25: float = 0.0
     pm10: float = 0.0
@@ -142,6 +144,8 @@ class HistoricalPoint(BaseModel):
     tree_ratio_pct: float = 0.0
     water_ratio_pct: float = 0.0
     built_ratio_pct: float = 0.0
+    other_ratio_pct: float = 0.0
+    other_ratio_pct: float = 0.0
     air_temp_c: float = 0.0
     rainfall_mm: float = 0.0
     water_score: int
@@ -213,7 +217,7 @@ class ForecastMetricDelta(BaseModel):
     water_change_pct: float
     pollution_change_pct: float
     lst_change_c: float
-    model_used: str = "Annualized Trend & Intervention Sensitivity + XGBoost Baseline"
+    model_used: str = "Annualized Trend & Intervention Sensitivity Model"
 
 
 class PredictionsResponse(BaseModel):
