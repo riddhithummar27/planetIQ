@@ -335,8 +335,9 @@ def _build_reasons(m: SpectralMetrics, water: int, veg: int, pollution: int) -> 
             reasons.append(f"Healthy tree canopy ({m.tree_ratio_pct:.1f}% cover, NDVI {m.ndvi:.2f}) moderates surface heat")
 
     if m.pm25 > 0:
+        cpcb_txt = f" · India CPCB {m.india_cpcb_naqi:.0f}" if m.india_cpcb_naqi > 0 else ""
         reasons.append(
-            f"Air burden {m.air_pollution_ratio_pct:.0f}% (PM2.5 {m.pm25:.1f} µg/m³, AQI {m.aqi:.0f}, NO2 {m.no2_umol_m2:.1f} µmol/m²)"
+            f"Air burden {m.air_pollution_ratio_pct:.0f}% (PM2.5 {m.pm25:.1f} µg/m³ · US EPA AQI {m.us_epa_aqi or m.aqi:.0f}{cpcb_txt} · NO2 {m.no2_umol_m2:.1f} µmol/m²)"
         )
     elif pollution < 62 or m.no2_umol_m2 > 90.0:
         reasons.append(f"Elevated Sentinel-5P NO2 ({m.no2_umol_m2:.1f} µmol/m², aerosol {m.aerosol_index:.2f})")

@@ -41,13 +41,13 @@ class AnalyzeRequest(BaseModel):
     display_name: str | None = None
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
-    radius_km: float = Field(default=3.0, ge=0.5, le=25.0)
+    radius_km: float = Field(default=1.0, ge=0.5, le=25.0)
     year: int = Field(default=2025, ge=2015, le=2026)
     force_refresh: bool = False
 
 
 class SpectralMetrics(BaseModel):
-    """Satellite spectral, 10m WorldCover land-cover ratios, and atmospheric measurements."""
+    """Satellite spectral, 10m Dynamic World land-cover ratios, and atmospheric measurements."""
 
     ndvi: float
     evi: float
@@ -66,6 +66,12 @@ class SpectralMetrics(BaseModel):
     pm25: float = 0.0
     pm10: float = 0.0
     aqi: float = 0.0
+    us_epa_aqi: float = 0.0
+    india_cpcb_naqi: float = 0.0
+    european_aqi: float = 0.0
+    aqi_category: str = ""
+    aqi_source: str = "Open-Meteo Copernicus CAMS"
+    soil_wetness_index: float | None = None
 
 
 class ComponentScores(BaseModel):
@@ -176,6 +182,7 @@ class AnalysisResponse(BaseModel):
     country: str
     lat: float
     lon: float
+    radius_km: float = 1.0
     observed_year: int
     scores: ComponentScores
     metrics: SpectralMetrics
@@ -186,7 +193,11 @@ class AnalysisResponse(BaseModel):
     recommendations: list[RecommendationItem]
     alerts: list[AlertItem]
     satellite_tile_url: str = ""
-    data_source: str = "Google Earth Engine (Sentinel-2, ESA WorldCover 10m, Landsat, Sentinel-5P) + Open-Meteo AQ"
+    landcover_source: str = "Google Dynamic World V1 (10m, observed year)"
+    data_source: str = (
+        "Google Earth Engine (Sentinel-2, Dynamic World V1 10m, Landsat, Sentinel-5P) "
+        "+ Open-Meteo Copernicus CAMS & ERA5 + NASA POWER"
+    )
 
 
 class ForecastMetricDelta(BaseModel):

@@ -57,6 +57,12 @@ export interface SpectralMetrics {
   pm25: number
   pm10: number
   aqi: number
+  us_epa_aqi?: number
+  india_cpcb_naqi?: number
+  european_aqi?: number
+  aqi_category?: string
+  aqi_source?: string
+  soil_wetness_index?: number | null
 }
 
 export interface ComponentScores {
@@ -152,6 +158,7 @@ export interface AnalysisResponse {
   country: string
   lat: number
   lon: number
+  radius_km?: number
   observed_year: number
   scores: ComponentScores
   metrics: SpectralMetrics
@@ -162,6 +169,7 @@ export interface AnalysisResponse {
   recommendations: RecommendationItem[]
   alerts: AlertItem[]
   satellite_tile_url: string
+  landcover_source?: string
   data_source: string
 }
 

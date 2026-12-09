@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     model_dir: Path = Path(__file__).resolve().parent.parent / "models"
     nominatim_user_agent: str = "PlanetIQ-Environmental-Intelligence/1.0"
+    waqi_token: str = ""
+    openaq_api_key: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

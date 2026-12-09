@@ -27,15 +27,15 @@ function formatSigned(val: number, decimals = 1, unit = ''): string {
 
 function deriveRatios(pt: HistoricalPoint) {
   const tree =
-    pt.tree_ratio_pct && pt.tree_ratio_pct > 0
+    typeof pt.tree_ratio_pct === 'number'
       ? pt.tree_ratio_pct
       : Math.max(0, Math.min(95, (pt.ndvi - 0.08) * 145))
   const water =
-    pt.water_ratio_pct && pt.water_ratio_pct > 0
+    typeof pt.water_ratio_pct === 'number'
       ? pt.water_ratio_pct
       : Math.max(0, Math.min(95, (pt.mndwi + 0.18) * 95))
   const built =
-    pt.built_ratio_pct && pt.built_ratio_pct > 0
+    typeof pt.built_ratio_pct === 'number'
       ? pt.built_ratio_pct
       : Math.max(2, Math.min(96, pt.urban_fraction * 100))
   return {

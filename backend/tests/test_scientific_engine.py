@@ -27,6 +27,9 @@ from app.engine.preprocessing import (
 )
 from app.engine.scoring import classify_ehi, compute_ehi, compute_priority_index
 from app.main import app
+from app.schemas import SpectralMetrics
+from app.services.air_quality_service import compute_india_cpcb_naqi, compute_us_epa_aqi
+from app.services.gee_service import compute_aoi_mean_metrics
 
 
 def test_ndvi_ndwi_mndwi_exact_formulas():
@@ -258,3 +261,36 @@ def test_polygon_grid_and_all_scientific_endpoints():
                 assert "missing_indicators" in body and "calculation_explanations" in body
 
     asyncio.run(_call_all())
+
+
+def test_us_epa_and_india_cpcb_aqi_breakpoints():
+    # External audit benchmark: PM2.5 = 62.4 ug/m3 -> US EPA > 150 (Unhealthy) & India CPCB ~108 (Moderately Polluted)
+    us_epa = compute_us_epa_aqi(pm2_5=62.4)
+    cpcb = compute_india_cpcb_naqi(pm2_5=62.4)
+    assert us_epa == 156.0
+    assert 105.0 <= cpcb <= 112.0
+
+    # Good baseline check
+    assert compute_us_epa_aqi(pm2_5=6.0) < 50.0
+    assert compute_india_cpcb_naqi(pm2_5=15.0) < 50.0
+
+
+def test_aoi_mean_preserves_zero_water_and_consistency():
+    cells = [
+        SpectralMetrics(
+            ndvi=0.18, evi=0.14, ndwi=-0.16, mndwi=-0.24, lst_c=33.5,
+            no2_umol_m2=65.0, so2_umol_m2=40.0, co_mmol_m2=28.0, aerosol_index=0.3,
+            urban_fraction=0.88, tree_ratio_pct=0.0, water_ratio_pct=0.0, built_ratio_pct=96.0,
+        ),
+        SpectralMetrics(
+            ndvi=0.22, evi=0.18, ndwi=-0.14, mndwi=-0.20, lst_c=32.5,
+            no2_umol_m2=61.0, so2_umol_m2=36.0, co_mmol_m2=26.0, aerosol_index=0.2,
+            urban_fraction=0.82, tree_ratio_pct=4.0, water_ratio_pct=0.0, built_ratio_pct=90.0,
+        ),
+    ]
+    mean_m = compute_aoi_mean_metrics(cells)
+    assert mean_m.ndvi == pytest.approx(0.20, abs=1e-4)
+    assert mean_m.mndwi == pytest.approx(-0.22, abs=1e-4)
+    assert mean_m.water_ratio_pct == 0.0
+    assert mean_m.tree_ratio_pct == pytest.approx(2.0, abs=0.1)
+    assert mean_m.built_ratio_pct == pytest.approx(93.0, abs=0.1)

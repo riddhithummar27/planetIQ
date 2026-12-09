@@ -132,12 +132,23 @@ def _s5p_range(aoi: ee.Geometry, start: str, end: str, use_nrti: bool = False) -
 
 
 def _worldcover_ratios() -> ee.Image:
-    """Return 10m ESA WorldCover v200 binary percentage bands (0 or 100) for tree, water, and built-up."""
+    """Fallback 10m ESA WorldCover v200 (2021 baseline) percentage bands when Dynamic World has no scenes."""
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
     tree_pct = wc.eq(10).Or(wc.eq(95)).multiply(100).rename("tree_ratio_pct")
     water_pct = wc.eq(80).Or(wc.eq(90)).multiply(100).rename("water_ratio_pct")
     built_pct = wc.eq(50).multiply(100).rename("built_ratio_pct")
-    return ee.Image.cat([tree_pct, water_pct, built_pct])
+    return ee.Image.cat([tree_pct, water_pct, built_pct]).toFloat()
+
+
+def _dynamic_world_ratios(aoi: ee.Geometry, start: str, end: str) -> ee.Image:
+    """Return 10m Google Dynamic World V1 annual discrete class ratios (0 or 100) for tree, water, and built."""
+    dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(aoi).filterDate(start, end)
+    lbl = dw.select("label").mode()
+    tree_pct = lbl.eq(1).multiply(100).rename("tree_ratio_pct")
+    water_pct = lbl.eq(0).multiply(100).rename("water_ratio_pct")
+    built_pct = lbl.eq(6).multiply(100).rename("built_ratio_pct")
+    dw_img = ee.Image.cat([tree_pct, water_pct, built_pct]).toFloat()
+    return ee.Image(ee.Algorithms.If(dw.size().gt(0), dw_img, _worldcover_ratios()))
 
 
 def _combined_stack_range(
@@ -145,29 +156,15 @@ def _combined_stack_range(
     start: str,
     end: str,
     use_nrti: bool = False,
-    max_cloud: int = 35,
-    include_worldcover: bool = True,
+    max_cloud: int = 45,
 ) -> ee.Image:
     s2 = _s2_composite_range(aoi, start, end, max_cloud=max_cloud)
     bands = [
         s2,
         _landsat_lst_range(aoi, start, end),
         _s5p_range(aoi, start, end, use_nrti=use_nrti),
+        _dynamic_world_ratios(aoi, start, end),
     ]
-    if include_worldcover:
-        bands.append(_worldcover_ratios())
-    else:
-        tree_pct = s2.select("ndvi").gte(0.32).multiply(100).rename("tree_ratio_pct")
-        water_pct = s2.select("mndwi").gte(0.05).Or(s2.select("ndwi").gte(0.12)).multiply(100).rename("water_ratio_pct")
-        built_pct = (
-            s2.select("ndbi")
-            .gte(0.0)
-            .And(s2.select("ndvi").lt(0.28))
-            .And(s2.select("mndwi").lt(0.05))
-            .multiply(100)
-            .rename("built_ratio_pct")
-        )
-        bands.append(ee.Image.cat([tree_pct, water_pct, built_pct]))
     return ee.Image.cat(bands)
 
 
@@ -211,23 +208,45 @@ def _grid_to_ee_fc(grid_gdf: Any) -> ee.FeatureCollection:
     return ee.FeatureCollection(ee_features)
 
 
+def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMetrics:
+    """Compute exact spatial average SpectralMetrics across all equal-area grid cells."""
+    n = max(1, len(zone_metrics))
+    avg = lambda attr: sum(float(getattr(m, attr)) for m in zone_metrics) / n
+    built_pct = round(avg("built_ratio_pct"), 1)
+    return SpectralMetrics(
+        ndvi=round(avg("ndvi"), 4),
+        evi=round(avg("evi"), 4),
+        ndwi=round(avg("ndwi"), 4),
+        mndwi=round(avg("mndwi"), 4),
+        lst_c=round(avg("lst_c"), 2),
+        no2_umol_m2=round(avg("no2_umol_m2"), 2),
+        so2_umol_m2=round(avg("so2_umol_m2"), 2),
+        co_mmol_m2=round(avg("co_mmol_m2"), 2),
+        aerosol_index=round(avg("aerosol_index"), 3),
+        urban_fraction=round(max(0.02, min(0.98, avg("urban_fraction"))), 3),
+        tree_ratio_pct=round(avg("tree_ratio_pct"), 1),
+        water_ratio_pct=round(avg("water_ratio_pct"), 1),
+        built_ratio_pct=built_pct,
+    )
+
+
 def fetch_location_satellite_data(
     lat: float,
     lon: float,
-    radius_km: float = 3.0,
+    radius_km: float = 1.0,
     target_year: int = 2025,
 ) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str]:
-    """Query Google Earth Engine for sub-zone metrics, WorldCover ratios, RGB tile URL, and historical series."""
+    """Query GEE for sub-zone metrics, annual Dynamic World 10m ratios, RGB tiles, and consistent history."""
     ok, msg = initialize_gee()
     if not ok:
         raise GEEUnavailableError(msg)
 
     grid_gdf = build_zone_grid(lat, lon, radius_km=radius_km, grid_size=5)
-    aoi = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1200)
     fc = _grid_to_ee_fc(grid_gdf)
+    study_geom = fc.geometry().dissolve()
 
     start, end = f"{target_year}-01-01", f"{target_year}-12-31"
-    stack = _combined_stack_range(aoi, start, end, include_worldcover=True)
+    stack = _combined_stack_range(study_geom, start, end)
     reduced = stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=30).getInfo()
 
     zone_metrics_by_idx: dict[int, SpectralMetrics] = {}
@@ -237,11 +256,12 @@ def fetch_location_satellite_data(
         zone_metrics_by_idx[idx] = _props_to_metrics(props)
 
     zone_metrics = [zone_metrics_by_idx[i] for i in range(len(grid_gdf))]
+    aoi_target_metrics = compute_aoi_mean_metrics(zone_metrics)
 
     # Generate live Sentinel-2 true-color RGB satellite tile URL for MapLibre
     s2_rgb = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
-        .filterBounds(aoi)
+        .filterBounds(study_geom)
         .filterDate(start, end)
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
         .median()
@@ -253,11 +273,11 @@ def fetch_location_satellite_data(
     except Exception:  # noqa: BLE001
         satellite_tile_url = ""
 
-    years = sorted({2020, 2021, 2022, 2023, 2024, target_year})
+    prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
 
     def _fetch_year(yr: int) -> HistoricalPoint:
-        yr_stats = _combined_stack_range(aoi, f"{yr}-01-01", f"{yr}-12-31", include_worldcover=False).reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=aoi, scale=100, maxPixels=1e7
+        yr_stats = _combined_stack_range(study_geom, f"{yr}-01-01", f"{yr}-12-31").reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=study_geom, scale=40, maxPixels=1e7
         ).getInfo()
         m = _props_to_metrics(yr_stats or {})
         scores, _ = model_suite.evaluate(m)
@@ -283,7 +303,31 @@ def fetch_location_satellite_data(
         )
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        history = list(pool.map(_fetch_year, years))
+        history = list(pool.map(_fetch_year, prior_years))
+
+    target_scores, _ = model_suite.evaluate(aoi_target_metrics)
+    history.append(
+        HistoricalPoint(
+            year=target_year,
+            ndvi=aoi_target_metrics.ndvi,
+            evi=aoi_target_metrics.evi,
+            ndwi=aoi_target_metrics.ndwi,
+            mndwi=aoi_target_metrics.mndwi,
+            lst_c=aoi_target_metrics.lst_c,
+            no2_umol_m2=aoi_target_metrics.no2_umol_m2,
+            so2_umol_m2=aoi_target_metrics.so2_umol_m2,
+            co_mmol_m2=aoi_target_metrics.co_mmol_m2,
+            aerosol_index=aoi_target_metrics.aerosol_index,
+            urban_fraction=aoi_target_metrics.urban_fraction,
+            tree_ratio_pct=aoi_target_metrics.tree_ratio_pct,
+            water_ratio_pct=aoi_target_metrics.water_ratio_pct,
+            built_ratio_pct=aoi_target_metrics.built_ratio_pct,
+            water_score=target_scores.water_score,
+            vegetation_score=target_scores.vegetation_score,
+            pollution_score=target_scores.pollution_score,
+            health_score=target_scores.health_score,
+        )
+    )
     history.sort(key=lambda pt: pt.year)
 
     return grid_gdf, zone_metrics, history, satellite_tile_url
@@ -302,7 +346,7 @@ def _latest_pass_meta(collection_id: str, aoi: ee.Geometry, start: str, end: str
 def fetch_live_detection(
     lat: float,
     lon: float,
-    radius_km: float = 3.0,
+    radius_km: float = 1.0,
     window_days: int = 30,
 ) -> tuple[Any, list[SpectralMetrics], list[SpectralMetrics], list[SatellitePassInfo]]:
     """Compare latest near-real-time GEE window against the same seasonal window one year ago."""

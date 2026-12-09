@@ -248,6 +248,8 @@ function App() {
   const [userLocation, setUserLocation] = useState<{ lat: number; lon: number; accuracy: number; updatedAt: string } | null>(null)
   const [gpsTracking, setGpsTracking] = useState(false)
   const [gpsBusy, setGpsBusy] = useState(false)
+  const [gpsAccuracyNote, setGpsAccuracyNote] = useState('')
+  const [radiusKm, setRadiusKm] = useState<1 | 2 | 3>(1)
   const [liveConsent, setLiveConsent] = useState<'unset' | 'gps_granted' | 'manual_only'>('unset')
   const [livePermissionOpen, setLivePermissionOpen] = useState(false)
   const [pendingLiveAction, setPendingLiveAction] = useState<'gps_once' | 'gps_track' | 'auto_scan'>('gps_once')
@@ -374,7 +376,10 @@ function App() {
   const runAnalysis = async (
     target: { name: string; display_name?: string; lat: number; lon: number },
     forceRefresh = false,
+    overrideRadius?: 1 | 2 | 3,
   ) => {
+    const activeRadius = overrideRadius ?? radiusKm
+    if (overrideRadius) setRadiusKm(overrideRadius)
     setLoading(true)
     setErrorBanner('')
     setHasSelectedLocation(true)
@@ -394,15 +399,14 @@ function App() {
         display_name: target.display_name,
         lat: target.lat,
         lon: target.lon,
-        radius_km: 3.0,
+        radius_km: activeRadius,
         year: 2025,
         force_refresh: forceRefresh,
       })
       setAnalysis(res)
-      const central = res.zones.features.find((f) => f.properties.zone_name.includes('Central'))?.properties
-        || res.zones.features[0]?.properties
-        || null
-      setSelectedZone(central)
+      // Default Overview & Summary to full AOI Spatial Average so metrics & 2025 History always match identically.
+      // Clicking any polygon cell on the map sets selectedZone for per-sector inspection.
+      setSelectedZone(null)
       const pred = await fetchPredictions(res.name)
       setPredictions(pred)
       const ranks = await fetchRankings()
@@ -430,7 +434,7 @@ function App() {
         name: target.name,
         lat: target.lat,
         lon: target.lon,
-        radius_km: 3.0,
+        radius_km: radiusKm,
         window_days: windowDays,
       })
       setLiveReport(report)
@@ -474,6 +478,14 @@ function App() {
       display_name: resolvedDisplay,
       lat,
       lon,
+    }
+    if (accuracy > 400) {
+      const km = (accuracy / 1000).toFixed(1)
+      const warnMsg = `Browser returned coarse Wi-Fi/IP estimate (±${Math.round(accuracy)} m / ~${km} km). Verify or type your exact locality above for street-level precision.`
+      setGpsAccuracyNote(warnMsg)
+      notify(warnMsg)
+    } else {
+      setGpsAccuracyNote('')
     }
     setHasSelectedLocation(true)
     setActivePlace(detectedPlace)
@@ -627,6 +639,7 @@ function App() {
   const handleShowManualLocation = (item: SearchResult) => {
     setSearch('')
     setSearchOpen(false)
+    setGpsAccuracyNote('')
     if (page === 'Explore') {
       setPage('Overview')
       void runAnalysis(item)
@@ -641,6 +654,7 @@ function App() {
   }
 
   const handlePickCoordinate = async (lat: number, lon: number) => {
+    setGpsAccuracyNote('')
     try {
       const place = await reverseLookup(lat, lon)
       void runAnalysis(place)
@@ -816,7 +830,7 @@ function App() {
         {
           name: 'AIR & POLLUTION',
           value: activeScores.pollution_score,
-          sub: `Burden ${activeMetrics.air_pollution_ratio_pct.toFixed(0)}% · PM2.5 ${activeMetrics.pm25.toFixed(1)} · AQI ${activeMetrics.aqi.toFixed(0)}`,
+          sub: `PM2.5 ${activeMetrics.pm25.toFixed(1)} µg/m³ · EPA AQI ${Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)}${activeMetrics.india_cpcb_naqi ? ` · CPCB ${Math.round(activeMetrics.india_cpcb_naqi)}` : ''}`,
           color: 'amber',
           icon: Wind,
         },
@@ -1100,10 +1114,34 @@ function App() {
               <div className="location-bar">
                 <div className="loc-icon"><MapIcon size={16} /></div>
                 <div>
-                  <small>SELECTED AREA</small>
+                  <small>SELECTED AREA (±{analysis?.radius_km ?? radiusKm} KM AOI)</small>
                   <strong>{activePlace.display_name}</strong>
                 </div>
-                <span className="location-tag"><span className="tiny-dot" />{selectedZone?.zone_name ?? 'AREA PROFILE'}</span>
+                {selectedZone ? (
+                  <button
+                    className="location-tag"
+                    title="Click to reset back to full AOI Spatial Average"
+                    onClick={() => setSelectedZone(null)}
+                    style={{ cursor: 'pointer' }}
+                  >
+                    <span className="tiny-dot" />{selectedZone.zone_name} · Reset AOI ×
+                  </button>
+                ) : (
+                  <span className="location-tag"><span className="tiny-dot" />AOI SPATIAL AVERAGE</span>
+                )}
+                <div className="filter-tabs horizon-tabs" aria-label="Analysis radius">
+                  {([1, 2, 3] as const).map((r) => (
+                    <button
+                      key={r}
+                      className={radiusKm === r ? 'active' : ''}
+                      disabled={loading}
+                      onClick={() => void runAnalysis(activePlace, false, r)}
+                      title={`Analyze ±${r} km neighborhood grid`}
+                    >
+                      {r} km
+                    </button>
+                  ))}
+                </div>
                 <a
                   className="button secondary compact-btn"
                   href={buildGoogleMapsSearchUrl({ lat: activePlace.lat, lon: activePlace.lon })}
@@ -1119,6 +1157,12 @@ function App() {
                 </button>
                 <div className="observation">YEAR <b>{analysis?.observed_year ?? 2025}</b></div>
               </div>
+              {gpsAccuracyNote && (
+                <div className="error-banner" style={{ marginBottom: 12, background: 'rgba(233,185,88,0.12)', borderColor: 'rgba(233,185,88,0.35)', color: '#f3d48b' }}>
+                  <span>{gpsAccuracyNote}</span>
+                  <button onClick={() => setGpsAccuracyNote('')}><X size={14} /></button>
+                </div>
+              )}
 
               {activeScores ? (
                 <div className="score-row">
@@ -1137,7 +1181,7 @@ function App() {
                         </p>
                       )}
                       <div className="score-foot">
-                        <span>{analysis?.data_source}</span>
+                        <span>{analysis?.data_source} · Research decision-support prototype (not an official regulatory agency).</span>
                       </div>
                     </div>
                     <div className="score-ring-wrap">
@@ -1266,10 +1310,10 @@ function App() {
                 <aside className="area-panel">
                   <div className="area-panel-head">
                     <div>
-                      <span className="panel-kicker">{selectedZone ? 'CLICKED ZONE' : 'AREA PROFILE'}</span>
+                      <span className="panel-kicker">{selectedZone ? 'CLICKED SECTOR' : 'AOI SPATIAL AVERAGE'}</span>
                       <h3>{selectedZone?.zone_name ?? activePlace.name}</h3>
                       <span className="area-sub">
-                        {selectedZone ? `${selectedZone.area_sq_km} km² · ${activePlace.name}` : activePlace.display_name}
+                        {selectedZone ? `${selectedZone.area_sq_km} km² · ${activePlace.name}` : `±${analysis?.radius_km ?? radiusKm} km grid mean · ${activePlace.display_name}`}
                       </span>
                     </div>
                   </div>
@@ -1446,8 +1490,8 @@ function App() {
                     {metricCards.map((m) => (
                       <div className="map-metric" key={m.name}><span>{m.name}</span><b>{m.value}<small>/100</small></b></div>
                     ))}
-                      <div className="map-metric"><span>TREE / BUILT / WATER</span><b>{activeMetrics.tree_ratio_pct.toFixed(0)}%<small> / {activeMetrics.built_ratio_pct.toFixed(0)}% / {activeMetrics.water_ratio_pct.toFixed(0)}%</small></b></div>
-                      <div className="map-metric"><span>PM2.5 &amp; EUROPEAN AQI</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ · AQI {activeMetrics.aqi.toFixed(0)}</small></b></div>
+                      <div className="map-metric"><span>TREE / BUILT / WATER</span><b>{activeMetrics.tree_ratio_pct.toFixed(1)}%<small> / {activeMetrics.built_ratio_pct.toFixed(1)}% / {activeMetrics.water_ratio_pct.toFixed(1)}%</small></b></div>
+                      <div className="map-metric"><span>AIR QUALITY (PM2.5 &amp; AQI)</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ · EPA {Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)} · CPCB {Math.round(activeMetrics.india_cpcb_naqi ?? 0)}</small></b></div>
                       <div className="map-metric"><span>LAND SURFACE TEMP</span><b>{activeMetrics.lst_c.toFixed(1)}<small> °C</small></b></div>
                     <div className="map-metric"><span>OSM CONTEXT</span><b>{analysis?.osm_context.green_features ?? 0}<small> parks · {analysis?.osm_context.water_features ?? 0} water</small></b></div>
                   </>

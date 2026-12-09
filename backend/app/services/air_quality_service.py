@@ -1,27 +1,180 @@
-"""Free Open-Meteo Air Quality (30-day CAMS mean) & Historical Climate Archive with Hargreaves PET."""
+"""Free Air Quality (Open-Meteo CAMS, optional WAQI/OpenAQ stations, US EPA AQI & India CPCB NAQI) & Climate Archive."""
 import math
 import httpx
 from pydantic import BaseModel
+from app.config import settings
 
 OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+NASA_POWER_DAILY_URL = "https://power.larc.nasa.gov/api/temporal/daily/point"
+
+
+def _piecewise_aqi(val: float, breakpoints: list[tuple[float, float, int, int]]) -> float:
+    """Compute piecewise linear AQI sub-index using standard environmental breakpoints."""
+    v = max(0.0, float(val))
+    for bp_lo, bp_hi, i_lo, i_hi in breakpoints:
+        if v <= bp_hi:
+            span = max(1e-9, bp_hi - bp_lo)
+            return ((i_hi - i_lo) / span) * (v - bp_lo) + i_lo
+    return float(breakpoints[-1][3])
+
+
+def compute_us_epa_aqi(
+    pm2_5: float,
+    pm10: float = 0.0,
+    no2_ugm3: float = 0.0,
+    so2_ugm3: float = 0.0,
+    co_ugm3: float = 0.0,
+) -> float:
+    """Compute official US EPA AQI (0-500) using 2024 PM2.5, PM10, NO2, SO2, and CO breakpoints."""
+    # US EPA 2024 PM2.5 breakpoints (ug/m3)
+    pm25_bp = [
+        (0.0, 9.0, 0, 50),
+        (9.0, 35.4, 51, 100),
+        (35.4, 55.4, 101, 150),
+        (55.4, 125.4, 151, 200),
+        (125.4, 225.4, 201, 300),
+        (225.4, 325.4, 301, 500),
+    ]
+    pm10_bp = [
+        (0.0, 54.0, 0, 50),
+        (54.0, 154.0, 51, 100),
+        (154.0, 254.0, 101, 150),
+        (254.0, 354.0, 151, 200),
+        (354.0, 424.0, 201, 300),
+        (424.0, 604.0, 301, 500),
+    ]
+    # Convert ug/m3 at standard pressure/temp: NO2 ppb ~= ugm3/1.88, SO2 ppb ~= ugm3/2.62, CO ppm ~= ugm3/1145
+    no2_ppb = max(0.0, no2_ugm3 / 1.88)
+    so2_ppb = max(0.0, so2_ugm3 / 2.62)
+    co_ppm = max(0.0, co_ugm3 / 1145.0)
+    no2_bp = [(0.0, 53.0, 0, 50), (53.0, 100.0, 51, 100), (100.0, 360.0, 101, 150), (360.0, 649.0, 151, 200)]
+    so2_bp = [(0.0, 35.0, 0, 50), (35.0, 75.0, 51, 100), (75.0, 185.0, 101, 150), (185.0, 304.0, 151, 200)]
+    co_bp = [(0.0, 4.4, 0, 50), (4.4, 9.4, 51, 100), (9.4, 12.4, 101, 150), (12.4, 15.4, 151, 200)]
+
+    sub_indices = [
+        _piecewise_aqi(pm2_5, pm25_bp),
+        _piecewise_aqi(pm10, pm10_bp),
+        _piecewise_aqi(no2_ppb, no2_bp),
+        _piecewise_aqi(so2_ppb, so2_bp),
+        _piecewise_aqi(co_ppm, co_bp),
+    ]
+    return round(min(500.0, max(sub_indices)), 0)
+
+
+def compute_india_cpcb_naqi(
+    pm2_5: float,
+    pm10: float = 0.0,
+    no2_ugm3: float = 0.0,
+    so2_ugm3: float = 0.0,
+    co_ugm3: float = 0.0,
+) -> float:
+    """Compute official India CPCB National Air Quality Index (NAQI, 0-500) from pollutant concentrations."""
+    pm25_bp = [
+        (0.0, 30.0, 0, 50),
+        (30.0, 60.0, 51, 100),
+        (60.0, 90.0, 101, 200),
+        (90.0, 120.0, 201, 300),
+        (120.0, 250.0, 301, 400),
+        (250.0, 380.0, 401, 500),
+    ]
+    pm10_bp = [
+        (0.0, 50.0, 0, 50),
+        (50.0, 100.0, 51, 100),
+        (100.0, 250.0, 101, 200),
+        (250.0, 350.0, 201, 300),
+        (350.0, 430.0, 301, 400),
+        (430.0, 510.0, 401, 500),
+    ]
+    no2_bp = [
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 180.0, 101, 200),
+        (180.0, 280.0, 201, 300),
+        (280.0, 400.0, 301, 400),
+        (400.0, 520.0, 401, 500),
+    ]
+    so2_bp = [
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 380.0, 101, 200),
+        (380.0, 800.0, 201, 300),
+        (800.0, 1600.0, 301, 400),
+        (1600.0, 2400.0, 401, 500),
+    ]
+    co_mgm3 = max(0.0, co_ugm3 / 1000.0)
+    co_bp = [
+        (0.0, 1.0, 0, 50),
+        (1.0, 2.0, 51, 100),
+        (2.0, 10.0, 101, 200),
+        (10.0, 17.0, 201, 300),
+        (17.0, 34.0, 301, 400),
+        (34.0, 51.0, 401, 500),
+    ]
+    sub_indices = [
+        _piecewise_aqi(pm2_5, pm25_bp),
+        _piecewise_aqi(pm10, pm10_bp),
+        _piecewise_aqi(no2_ugm3, no2_bp),
+        _piecewise_aqi(so2_ugm3, so2_bp),
+        _piecewise_aqi(co_mgm3, co_bp),
+    ]
+    return round(min(500.0, max(sub_indices)), 0)
+
+
+def _epa_category(us_aqi: float) -> str:
+    if us_aqi <= 50:
+        return "Good (US EPA)"
+    if us_aqi <= 100:
+        return "Moderate (US EPA)"
+    if us_aqi <= 150:
+        return "Unhealthy for Sensitive Groups (US EPA)"
+    if us_aqi <= 200:
+        return "Unhealthy (US EPA)"
+    if us_aqi <= 300:
+        return "Very Unhealthy (US EPA)"
+    return "Hazardous (US EPA)"
 
 
 class GroundAirQuality(BaseModel):
-    """30-day representative + latest ground-level CAMS air quality observations (zero API key)."""
+    """30-day representative or physical-station ground-level air quality observations."""
 
     pm2_5: float = 18.0
     pm10: float = 30.0
     european_aqi: float = 45.0
+    us_epa_aqi: float = 65.0
+    india_cpcb_naqi: float = 40.0
+    aqi_category: str = "Moderate (US EPA)"
     nitrogen_dioxide: float = 20.0
     sulphur_dioxide: float = 8.0
     carbon_monoxide: float = 300.0
     observed_time: str = ""
-    averaging_period: str = "30-day CAMS hourly mean"
+    averaging_period: str = "30-day Copernicus CAMS hourly mean"
+    source_label: str = "Open-Meteo Copernicus CAMS"
+
+
+async def _fetch_waqi_station(lat: float, lon: float) -> dict | None:
+    """Optionally fetch physical air-quality station telemetry from WAQI when WAQI_TOKEN is set."""
+    if not settings.waqi_token:
+        return None
+    try:
+        url = f"https://api.waqi.info/feed/geo:{lat:.5f};{lon:.5f}/"
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"token": settings.waqi_token})
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            if payload.get("status") != "ok":
+                return None
+            return payload.get("data") or None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def fetch_ground_air_quality(lat: float, lon: float) -> GroundAirQuality:
-    """Fetch 30-day hourly Copernicus CAMS PM2.5, PM10, NO2, SO2, CO, and European AQI means."""
+    """
+    Fetch Copernicus CAMS 30-day hourly pollutant concentrations (and optional WAQI ground station),
+    computing exact US EPA AQI (0-500), India CPCB NAQI (0-500), and preserving EU EAQI.
+    """
     params = {
         "latitude": lat,
         "longitude": lon,
@@ -45,15 +198,45 @@ async def fetch_ground_air_quality(lat: float, lon: float) -> GroundAirQuality:
             cur_v = cur.get(field)
             return float(cur_v) if cur_v is not None else default
 
+        pm25 = _mean_or_cur("pm2_5", 18.0)
+        pm10 = _mean_or_cur("pm10", 30.0)
+        eu_aqi = _mean_or_cur("european_aqi", 45.0)
+        no2 = _mean_or_cur("nitrogen_dioxide", 20.0)
+        so2 = _mean_or_cur("sulphur_dioxide", 8.0)
+        co = _mean_or_cur("carbon_monoxide", 300.0)
+        source_label = "Open-Meteo Copernicus CAMS (0.4 deg model)"
+        avg_period = "30-day Copernicus CAMS hourly mean"
+        obs_time = str(cur.get("time") or "")
+
+        waqi = await _fetch_waqi_station(lat, lon)
+        if waqi:
+            iaqi = waqi.get("iaqi") or {}
+            station_name = str((waqi.get("city") or {}).get("name") or "WAQI Ground Station")
+            source_label = f"WAQI Ground Station ({station_name}) + CAMS"
+            avg_period = "Latest station reading + 30-day CAMS background"
+            obs_time = str((waqi.get("time") or {}).get("iso") or obs_time)
+            # Keep physical CAMS ug/m3 for PM2.5 unless WAQI raw metrics exist; WAQI exposes AQI subindices in iaqi
+            if isinstance(iaqi.get("pm25"), dict) and iaqi["pm25"].get("v") is not None:
+                us_epa = float(iaqi["pm25"]["v"])
+            else:
+                us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
+        else:
+            us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
+
+        cpcb_naqi = compute_india_cpcb_naqi(pm25, pm10, no2, so2, co)
         return GroundAirQuality(
-            pm2_5=_mean_or_cur("pm2_5", 18.0),
-            pm10=_mean_or_cur("pm10", 30.0),
-            european_aqi=_mean_or_cur("european_aqi", 45.0),
-            nitrogen_dioxide=_mean_or_cur("nitrogen_dioxide", 20.0),
-            sulphur_dioxide=_mean_or_cur("sulphur_dioxide", 8.0),
-            carbon_monoxide=_mean_or_cur("carbon_monoxide", 300.0),
-            observed_time=str(cur.get("time") or ""),
-            averaging_period="30-day Copernicus CAMS hourly mean",
+            pm2_5=pm25,
+            pm10=pm10,
+            european_aqi=eu_aqi,
+            us_epa_aqi=us_epa,
+            india_cpcb_naqi=cpcb_naqi,
+            aqi_category=_epa_category(us_epa),
+            nitrogen_dioxide=no2,
+            sulphur_dioxide=so2,
+            carbon_monoxide=co,
+            observed_time=obs_time,
+            averaging_period=avg_period,
+            source_label=source_label,
         )
     except Exception:  # noqa: BLE001
         return GroundAirQuality(averaging_period="Fallback (Open-Meteo CAMS unreachable)")
@@ -134,5 +317,32 @@ async def fetch_historical_climate_archive(
             total_pet = sum(vals["pets"]) if vals["pets"] else max(400.0, mean_temp * 48.0)
             out[yr] = (round(mean_temp, 1), round(total_rain, 1), round(total_pet, 1))
         return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+async def fetch_nasa_power_climatology(lat: float, lon: float) -> dict[str, float]:
+    """Fetch NASA POWER 20-year climatology (T2M deg C, PRECTOTCORR mm/day, GWETTOP soil wetness 0-1)."""
+    url = "https://power.larc.nasa.gov/api/temporal/climatology/point"
+    params = {
+        "parameters": "T2M,PRECTOTCORR,GWETTOP",
+        "community": "AG",
+        "longitude": round(lon, 4),
+        "latitude": round(lat, 4),
+        "format": "JSON",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            param = (resp.json().get("properties") or {}).get("parameter") or {}
+        t2m_ann = float((param.get("T2M") or {}).get("ANN", 0.0))
+        prec_ann = float((param.get("PRECTOTCORR") or {}).get("ANN", 0.0)) * 365.25
+        soil_ann = float((param.get("GWETTOP") or {}).get("ANN", 0.0))
+        return {
+            "baseline_temp_c": round(t2m_ann, 2),
+            "baseline_rain_mm": round(prec_ann, 1),
+            "soil_wetness_index": round(max(0.0, min(1.0, soil_ann)), 3),
+        }
     except Exception:  # noqa: BLE001
         return {}

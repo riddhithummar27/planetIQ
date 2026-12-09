@@ -4,6 +4,7 @@ from shapely.geometry import Point, mapping
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from app.db.models import Alert, EnvironmentalZone, Location, Observation, Recommendation
+from app.services.air_quality_service import _epa_category, compute_india_cpcb_naqi, compute_us_epa_aqi
 from app.schemas import (
     AlertItem,
     AnalysisResponse,
@@ -46,6 +47,8 @@ def get_location_by_name(db: Session, name: str) -> Location | None:
 
 
 def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
+    us_epa = compute_us_epa_aqi(row.pm25, row.pm10) if row.pm25 > 0 else float(row.aqi or 0.0)
+    cpcb = compute_india_cpcb_naqi(row.pm25, row.pm10) if row.pm25 > 0 else 0.0
     return SpectralMetrics(
         ndvi=row.ndvi,
         evi=row.evi,
@@ -63,7 +66,10 @@ def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
         air_pollution_ratio_pct=row.air_pollution_ratio_pct,
         pm25=row.pm25,
         pm10=row.pm10,
-        aqi=row.aqi,
+        aqi=us_epa,
+        us_epa_aqi=us_epa,
+        india_cpcb_naqi=cpcb,
+        aqi_category=_epa_category(us_epa),
     )
 
 
@@ -94,6 +100,7 @@ def save_location_analysis(
     lat: float,
     lon: float,
     osm_context: OsmContext,
+    analysis_meta: dict | None = None,
     satellite_tile_url: str = "",
     zone_records: list[dict],
     history: list[HistoricalPoint],
@@ -102,6 +109,9 @@ def save_location_analysis(
     existing: Location | None = None,
 ) -> Location:
     """Persist location, PostGIS polygon zones, historical observations, alerts, and recommendations."""
+    osm_payload = osm_context.model_dump()
+    if analysis_meta:
+        osm_payload["analysis_meta"] = analysis_meta
     if existing is not None:
         loc = existing
         loc.name = name
@@ -110,7 +120,7 @@ def save_location_analysis(
         loc.latitude = lat
         loc.longitude = lon
         loc.geom = from_shape(Point(lon, lat), srid=4326)
-        loc.osm_context = osm_context.model_dump()
+        loc.osm_context = osm_payload
         loc.satellite_tile_url = satellite_tile_url
         db.execute(delete(EnvironmentalZone).where(EnvironmentalZone.location_id == loc.id))
         db.execute(delete(Observation).where(Observation.location_id == loc.id))
@@ -125,7 +135,7 @@ def save_location_analysis(
             latitude=lat,
             longitude=lon,
             geom=from_shape(Point(lon, lat), srid=4326),
-            osm_context=osm_context.model_dump(),
+            osm_context=osm_payload,
             satellite_tile_url=satellite_tile_url,
         )
         db.add(loc)
@@ -240,16 +250,25 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
         select(Recommendation).where(Recommendation.location_id == loc.id).order_by(Recommendation.id)
     ).scalars().all()
 
-    central = next((z for z in zones if "Central" in z.zone_name), zones[0])
-    scores = ComponentScores(
-        health_score=central.health_score,
-        stress_level=central.stress_level,  # type: ignore[arg-type]
-        stress_label=central.stress_label,
-        water_score=central.water_score,
-        vegetation_score=central.vegetation_score,
-        pollution_score=central.pollution_score,
-    )
-    metrics = _build_metrics_from_zone(central)
+    meta = (loc.osm_context or {}).get("analysis_meta") or {}
+    if meta.get("schema_version") == 2 and meta.get("aoi_scores") and meta.get("aoi_metrics"):
+        scores = ComponentScores(**meta["aoi_scores"])
+        metrics = SpectralMetrics(**meta["aoi_metrics"])
+        reasons = list(meta.get("aoi_reasons") or [])
+        radius_km = float(meta.get("radius_km") or 1.0)
+    else:
+        central = next((z for z in zones if "Central" in z.zone_name), zones[0])
+        scores = ComponentScores(
+            health_score=central.health_score,
+            stress_level=central.stress_level,  # type: ignore[arg-type]
+            stress_label=central.stress_label,
+            water_score=central.water_score,
+            vegetation_score=central.vegetation_score,
+            pollution_score=central.pollution_score,
+        )
+        metrics = _build_metrics_from_zone(central)
+        reasons = list(central.reasons or [])
+        radius_km = 3.0
 
     history = [
         HistoricalPoint(
@@ -264,9 +283,9 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
             co_mmol_m2=o.co_mmol_m2,
             aerosol_index=o.aerosol_index,
             urban_fraction=o.urban_fraction,
-            tree_ratio_pct=o.tree_ratio_pct if (o.tree_ratio_pct or 0.0) > 0 else round(max(0.0, min(95.0, (o.ndvi - 0.08) * 145.0)), 1),
-            water_ratio_pct=o.water_ratio_pct if (o.water_ratio_pct or 0.0) > 0 else round(max(0.0, min(95.0, (o.mndwi + 0.18) * 95.0)), 1),
-            built_ratio_pct=o.built_ratio_pct if (o.built_ratio_pct or 0.0) > 0 else round(max(2.0, min(96.0, o.urban_fraction * 100.0)), 1),
+            tree_ratio_pct=round(float(o.tree_ratio_pct), 1) if o.tree_ratio_pct is not None else 0.0,
+            water_ratio_pct=round(float(o.water_ratio_pct), 1) if o.water_ratio_pct is not None else 0.0,
+            built_ratio_pct=round(float(o.built_ratio_pct), 1) if o.built_ratio_pct is not None else round(max(2.0, min(96.0, o.urban_fraction * 100.0)), 1),
             air_temp_c=o.air_temp_c or 0.0,
             rainfall_mm=o.rainfall_mm or 0.0,
             water_score=o.water_score,
@@ -284,10 +303,11 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
         country=loc.country,
         lat=loc.latitude,
         lon=loc.longitude,
+        radius_km=radius_km,
         observed_year=history[-1].year if history else 2025,
         scores=scores,
         metrics=metrics,
-        reasons=list(central.reasons or []),
+        reasons=reasons,
         osm_context=OsmContext(**(loc.osm_context or {})),
         zones=GeoJSONFeatureCollection(features=[_zone_row_to_feature(z) for z in zones]),
         history=history,
@@ -337,7 +357,21 @@ def list_priority_rankings(db: Session) -> list[RankingItem]:
         ).scalars().all()
         if not zones:
             continue
-        central = next((z for z in zones if "Central" in z.zone_name), zones[0])
+        meta = (loc.osm_context or {}).get("analysis_meta") or {}
+        if meta.get("schema_version") == 2 and meta.get("aoi_scores"):
+            sc = meta["aoi_scores"]
+            h_score = int(sc["health_score"])
+            s_level = str(sc["stress_level"])
+            w_score = int(sc["water_score"])
+            v_score = int(sc["vegetation_score"])
+            p_score = int(sc["pollution_score"])
+        else:
+            central = next((z for z in zones if "Central" in z.zone_name), zones[0])
+            h_score = central.health_score
+            s_level = central.stress_level
+            w_score = central.water_score
+            v_score = central.vegetation_score
+            p_score = central.pollution_score
         items.append(
             RankingItem(
                 location_id=loc.id,
@@ -346,12 +380,12 @@ def list_priority_rankings(db: Session) -> list[RankingItem]:
                 country=loc.country,
                 lat=loc.latitude,
                 lon=loc.longitude,
-                health_score=central.health_score,
-                stress_level=central.stress_level,  # type: ignore[arg-type]
-                stress_label=_stress_label(central.stress_level),
-                water_score=central.water_score,
-                vegetation_score=central.vegetation_score,
-                pollution_score=central.pollution_score,
+                health_score=h_score,
+                stress_level=s_level,  # type: ignore[arg-type]
+                stress_label=_stress_label(s_level),
+                water_score=w_score,
+                vegetation_score=v_score,
+                pollution_score=p_score,
                 priority_rank=0,
             )
         )
