@@ -37,40 +37,85 @@ async def search_locations(query: str, limit: int = 8) -> list[SearchResult]:
 
 
 async def reverse_geocode(lat: float, lon: float) -> SearchResult:
-    """Resolve clicked map coordinates to a human-readable OSM place name."""
+    """Resolve clicked map coordinates to a human-readable OSM place name with BigDataCloud fallback."""
     headers = {"User-Agent": settings.nominatim_user_agent, "Accept-Language": "en"}
-    params = {"lat": lat, "lon": lon, "format": "jsonv2", "addressdetails": 1, "zoom": 14}
+    for zoom in (14, 12):
+        try:
+            params = {"lat": lat, "lon": lon, "format": "jsonv2", "addressdetails": 1, "zoom": zoom}
+            async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+                resp = await client.get(f"{NOMINATIM_BASE}/reverse", params=params)
+                resp.raise_for_status()
+                row = resp.json()
+            addr = row.get("address") or {}
+            locality = (
+                addr.get("suburb")
+                or addr.get("neighbourhood")
+                or addr.get("quarter")
+                or addr.get("hamlet")
+                or addr.get("village")
+                or addr.get("town")
+                or addr.get("city_district")
+                or addr.get("county")
+                or addr.get("state_district")
+                or addr.get("city")
+                or addr.get("state")
+                or row.get("name")
+            )
+            if locality:
+                city_part = addr.get("city") or addr.get("town") or addr.get("state_district") or ""
+                state_part = addr.get("state") or ""
+                country_part = addr.get("country") or ""
+                clean_parts = [p for p in [locality, city_part if city_part != locality else "", state_part, country_part] if p]
+                display = row.get("display_name") or ", ".join(clean_parts)
+                return SearchResult(
+                    name=str(locality),
+                    display_name=display,
+                    lat=lat,
+                    lon=lon,
+                    country=str(country_part),
+                    category=str(row.get("type", "coordinate")),
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Fallback: free BigDataCloud client reverse geocode (zero API key)
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
-            resp = await client.get(f"{NOMINATIM_BASE}/reverse", params=params)
-            resp.raise_for_status()
-            row = resp.json()
-        addr = row.get("address") or {}
-        name = (
-            addr.get("suburb")
-            or addr.get("neighbourhood")
-            or addr.get("city_district")
-            or addr.get("city")
-            or addr.get("town")
-            or addr.get("village")
-            or row.get("name")
-            or f"{lat:.4f}, {lon:.4f}"
-        )
-        return SearchResult(
-            name=name,
-            display_name=row.get("display_name", f"{name} ({lat:.4f}, {lon:.4f})"),
-            lat=lat,
-            lon=lon,
-            country=addr.get("country", ""),
-            category=row.get("type", "coordinate"),
-        )
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            bdc = await client.get(
+                "https://api.bigdatacloud.net/data/reverse-geocode-client",
+                params={"latitude": lat, "longitude": lon, "localityLanguage": "en"},
+            )
+            if bdc.status_code == 200:
+                b = bdc.json()
+                loc_name = b.get("locality") or b.get("city") or b.get("principalSubdivision")
+                if loc_name:
+                    parts = [
+                        p
+                        for p in [
+                            loc_name,
+                            b.get("city") if b.get("city") != loc_name else "",
+                            b.get("principalSubdivision"),
+                            b.get("countryName"),
+                        ]
+                        if p
+                    ]
+                    return SearchResult(
+                        name=str(loc_name),
+                        display_name=", ".join(parts),
+                        lat=lat,
+                        lon=lon,
+                        country=str(b.get("countryName") or ""),
+                        category="locality",
+                    )
     except Exception:  # noqa: BLE001
-        return SearchResult(
-            name=f"Area {lat:.3f}, {lon:.3f}",
-            display_name=f"Coordinates {lat:.4f}, {lon:.4f}",
-            lat=lat,
-            lon=lon,
-        )
+        pass
+
+    return SearchResult(
+        name=f"Location {lat:.4f}, {lon:.4f}",
+        display_name=f"Unresolved coordinate ({lat:.4f}, {lon:.4f})",
+        lat=lat,
+        lon=lon,
+    )
 
 
 async def fetch_osm_context(lat: float, lon: float, radius_m: int = 1500) -> OsmContext:

@@ -1,6 +1,7 @@
-"""Random Forest & XGBoost environmental classification, ratio scoring, and forecasting models."""
+"""Random Forest, XGBoost baseline & Annualized Trend/Intervention Sensitivity environmental models."""
 from pathlib import Path
 import json
+import math
 import joblib
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
@@ -67,13 +68,12 @@ def compute_component_scores(m: SpectralMetrics) -> tuple[int, int, int]:
 
 
 def _composite_health_target(m: SpectralMetrics, water: int, veg: int, clean_air: int) -> float:
-    """Compute physical environmental health score, treating open-water cells fairly."""
+    """Compute exact, transparent Environmental Health Score from component sub-scores."""
     if m.water_ratio_pct >= 65.0:
         # Open-water / coastal marine cells: score by water presence & clean air, not land tree canopy
-        return max(15.0, min(96.0, 0.55 * water + 0.45 * clean_air))
-    heat_penalty = max(0.0, m.lst_c - 33.0) * 0.95
-    raw = 0.24 * water + 0.42 * veg + 0.34 * clean_air - heat_penalty
-    return max(8.0, min(96.0, raw))
+        return max(15.0, min(98.0, 0.55 * water + 0.45 * clean_air))
+    # Land/mixed zones: exact equal-weighted mean of Water (W), Vegetation (V), and Pollution (P)
+    return max(5.0, min(98.0, (water + veg + clean_air) / 3.0))
 
 
 def _metrics_to_vector(m: SpectralMetrics) -> np.ndarray:
@@ -217,23 +217,16 @@ class EnvironmentalModelSuite:
         return all([self.rf_scorer is not None, self.rf_classifier is not None, self.xgb_forecaster is not None])
 
     def evaluate(self, metrics: SpectralMetrics) -> tuple[ComponentScores, list[str]]:
-        """Run Random Forest classification/regression calibrated on real GEE + Open-Meteo benchmarks."""
+        """Evaluate transparent component sub-scores, exact composite Health Score, and RED/YELLOW/GREEN class."""
         assert self.rf_scorer is not None and self.rf_classifier is not None
-        vec = _metrics_to_vector(metrics)
         water_score, vegetation_score, pollution_score = compute_component_scores(metrics)
         target = _composite_health_target(metrics, water_score, vegetation_score, pollution_score)
-        rf_score = float(self.rf_scorer.predict(vec)[0])
-        # Protect open-water/coastal zones cleanly; blend RF benchmark prediction with physical spectral score
-        if metrics.water_ratio_pct >= 65.0:
-            health_score = _clamp_score(target)
-        else:
-            health_score = _clamp_score(0.35 * rf_score + 0.65 * target)
-        pred_cls = int(self.rf_classifier.predict(vec)[0])
+        health_score = _clamp_score(target)
 
-        if health_score >= 70 or (pred_cls == 2 and health_score >= 66):
+        if health_score >= 70:
             stress_level: StressLevel = "green"
             stress_label = "Relatively healthy"
-        elif health_score >= 40 or (pred_cls == 1 and health_score >= 38):
+        elif health_score >= 40:
             stress_level = "yellow"
             stress_label = "Moderate environmental stress"
         else:
@@ -283,21 +276,23 @@ class EnvironmentalModelSuite:
                 net_delta = xgb_delta + trend_contrib + policy_uplift
 
                 if interv_flag == 0.0:
-                    veg_pct = round(min(-1.0, -horizon * (0.9 + metrics.urban_fraction * 0.9)), 1)
-                    water_pct = round(min(-0.5, -horizon * (0.45 + max(0.0, metrics.lst_c - 28.0) * 0.08)), 1)
-                    air_pct = round(max(1.5, horizon * (1.1 + metrics.urban_fraction * 0.8)), 1)
-                    lst_delta = round(horizon * (0.14 + metrics.urban_fraction * 0.08), 2)
+                    # Non-linear saturating urban drift curve: 1 - exp(-k*t) avoids artificial linear multiples
+                    veg_pct = round(-max(0.8, (1.0 - math.exp(-0.115 * horizon)) * (12.0 + metrics.urban_fraction * 12.0)), 1)
+                    water_pct = round(-max(0.4, (1.0 - math.exp(-0.110 * horizon)) * (6.5 + max(0.0, metrics.lst_c - 28.0) * 0.9)), 1)
+                    air_pct = round(max(1.2, (1.0 - math.exp(-0.120 * horizon)) * (14.0 + metrics.urban_fraction * 10.5)), 1)
+                    lst_delta = round((1.0 - math.exp(-0.095 * horizon)) * (1.8 + metrics.urban_fraction * 1.1), 2)
                 else:
                     policy_scale = 1.0 + (policy_momentum_score / 250.0)
-                    veg_pct = round(max(1.5, horizon * (0.75 + (1.0 - max(0.0, metrics.ndvi)) * 0.9) * policy_scale), 1)
-                    water_pct = round(max(0.8, horizon * 0.45 * policy_scale), 1)
-                    air_pct = round(min(-1.2, -horizon * (0.95 + (100 - baseline.pollution_score) * 0.03) * policy_scale), 1)
-                    lst_delta = round(-horizon * 0.12 * policy_scale, 2)
+                    veg_pct = round(max(1.4, (1.0 - math.exp(-0.135 * horizon)) * (14.0 + (1.0 - max(0.0, metrics.ndvi)) * 11.0) * policy_scale), 1)
+                    water_pct = round(max(0.7, (1.0 - math.exp(-0.130 * horizon)) * 6.8 * policy_scale), 1)
+                    air_pct = round(-max(1.2, (1.0 - math.exp(-0.145 * horizon)) * (16.0 + (100 - baseline.pollution_score) * 0.35) * policy_scale), 1)
+                    lst_delta = round(-(1.0 - math.exp(-0.120 * horizon)) * 1.75 * policy_scale, 2)
 
-                proj_health = _clamp_score(baseline.health_score + net_delta)
                 proj_water = _clamp_score(baseline.water_score * (1.0 + water_pct / 100.0))
                 proj_veg = _clamp_score(baseline.vegetation_score * (1.0 + veg_pct / 100.0))
                 proj_pol = _clamp_score(baseline.pollution_score - air_pct * 0.6)
+                comp_health = _composite_health_target(metrics, proj_water, proj_veg, proj_pol)
+                proj_health = _clamp_score(0.75 * comp_health + 0.25 * (baseline.health_score + net_delta))
 
                 results.append(
                     ForecastMetricDelta(
@@ -312,9 +307,9 @@ class EnvironmentalModelSuite:
                         pollution_change_pct=air_pct,
                         lst_change_c=lst_delta,
                         model_used=(
-                            "XGBoost Regressor + Live Web Gov Schemes & Blogs"
+                            "Annualized Trend & Intervention Sensitivity + Live Web Gov Schemes & Blogs"
                             if policy_momentum_score > 0
-                            else "XGBoost Regressor + Random Forest Classifier"
+                            else "Annualized Trend & Intervention Sensitivity + XGBoost Baseline"
                         ),
                     )
                 )
@@ -326,8 +321,9 @@ def _build_reasons(m: SpectralMetrics, water: int, veg: int, pollution: int) -> 
     if m.water_ratio_pct >= 65.0:
         reasons.append(f"Predominantly aquatic/coastal sector ({m.water_ratio_pct:.1f}% surface water, MNDWI {m.mndwi:.2f})")
     else:
+        other_pct = max(0.0, 100.0 - m.tree_ratio_pct - m.built_ratio_pct - m.water_ratio_pct)
         reasons.append(
-            f"10m land ratios: {m.tree_ratio_pct:.1f}% tree canopy · {m.built_ratio_pct:.1f}% built-up · {m.water_ratio_pct:.1f}% water"
+            f"10m land ratios: {m.tree_ratio_pct:.1f}% tree · {m.built_ratio_pct:.1f}% built · {m.water_ratio_pct:.1f}% water · {other_pct:.1f}% crops/bare/grass"
         )
         if veg < 55 or m.tree_ratio_pct < 12.0:
             reasons.append(f"Sparse tree canopy ({m.tree_ratio_pct:.1f}% cover, NDVI {m.ndvi:.2f}) elevates urban heat ({m.lst_c:.1f} °C)")
@@ -336,8 +332,9 @@ def _build_reasons(m: SpectralMetrics, water: int, veg: int, pollution: int) -> 
 
     if m.pm25 > 0:
         cpcb_txt = f" · India CPCB {m.india_cpcb_naqi:.0f}" if m.india_cpcb_naqi > 0 else ""
+        eu_txt = f" · EU EAQI {m.european_aqi:.0f}" if m.european_aqi > 0 else ""
         reasons.append(
-            f"Air burden {m.air_pollution_ratio_pct:.0f}% (PM2.5 {m.pm25:.1f} µg/m³ · US EPA AQI {m.us_epa_aqi or m.aqi:.0f}{cpcb_txt} · NO2 {m.no2_umol_m2:.1f} µmol/m²)"
+            f"Air burden {m.air_pollution_ratio_pct:.0f}% (PM2.5 {m.pm25:.1f} µg/m³ · US EPA AQI {m.us_epa_aqi or m.aqi:.0f}{cpcb_txt}{eu_txt} · NO2 {m.no2_umol_m2:.1f} µmol/m²)"
         )
     elif pollution < 62 or m.no2_umol_m2 > 90.0:
         reasons.append(f"Elevated Sentinel-5P NO2 ({m.no2_umol_m2:.1f} µmol/m², aerosol {m.aerosol_index:.2f})")

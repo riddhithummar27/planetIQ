@@ -230,7 +230,10 @@ export function HistoricalAnalysisPanel({ analysis, loading, onRefreshHistory }:
         <div className="trend-head">
           <div>
             <h2>Annual satellite &amp; internet climate series ({sortedHistory[0].year}–{sortedHistory[sortedHistory.length - 1].year})</h2>
-            <p>Google Earth Engine (Sentinel-2, Landsat, Sentinel-5P) + Open-Meteo Historical Internet Archive</p>
+            <p>
+              Google Earth Engine (Sentinel-2, Dynamic World V1, Landsat, Sentinel-5P) + Open-Meteo ERA5 ·{' '}
+              <em>2020–2024 air scores use Sentinel-5P columns; {analysis.observed_year} incorporates CAMS PM2.5/PM10.</em>
+            </p>
           </div>
           <div className="filter-tabs">
             <button className={chartMode === 'scores' ? 'active' : ''} onClick={() => setChartMode('scores')}>Scores (0–100)</button>

@@ -213,7 +213,7 @@ class ForecastMetricDelta(BaseModel):
     water_change_pct: float
     pollution_change_pct: float
     lst_change_c: float
-    model_used: str = "XGBoost Regressor + Random Forest Classifier"
+    model_used: str = "Annualized Trend & Intervention Sensitivity + XGBoost Baseline"
 
 
 class PredictionsResponse(BaseModel):

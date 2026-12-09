@@ -4,7 +4,7 @@ from shapely.geometry import Point, mapping
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from app.db.models import Alert, EnvironmentalZone, Location, Observation, Recommendation
-from app.services.air_quality_service import _epa_category, compute_india_cpcb_naqi, compute_us_epa_aqi
+from app.services.air_quality_service import _epa_category, compute_eu_eaqi, compute_india_cpcb_naqi, compute_us_epa_aqi
 from app.schemas import (
     AlertItem,
     AnalysisResponse,
@@ -49,6 +49,7 @@ def get_location_by_name(db: Session, name: str) -> Location | None:
 def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
     us_epa = compute_us_epa_aqi(row.pm25, row.pm10) if row.pm25 > 0 else float(row.aqi or 0.0)
     cpcb = compute_india_cpcb_naqi(row.pm25, row.pm10) if row.pm25 > 0 else 0.0
+    eu_eaqi = compute_eu_eaqi(row.pm25, row.pm10) if row.pm25 > 0 else 0.0
     return SpectralMetrics(
         ndvi=row.ndvi,
         evi=row.evi,
@@ -69,6 +70,7 @@ def _build_metrics_from_zone(row: EnvironmentalZone) -> SpectralMetrics:
         aqi=us_epa,
         us_epa_aqi=us_epa,
         india_cpcb_naqi=cpcb,
+        european_aqi=eu_eaqi,
         aqi_category=_epa_category(us_epa),
     )
 
@@ -251,7 +253,7 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
     ).scalars().all()
 
     meta = (loc.osm_context or {}).get("analysis_meta") or {}
-    if meta.get("schema_version") == 2 and meta.get("aoi_scores") and meta.get("aoi_metrics"):
+    if meta.get("schema_version", 0) >= 2 and meta.get("aoi_scores") and meta.get("aoi_metrics"):
         scores = ComponentScores(**meta["aoi_scores"])
         metrics = SpectralMetrics(**meta["aoi_metrics"])
         reasons = list(meta.get("aoi_reasons") or [])
@@ -358,7 +360,7 @@ def list_priority_rankings(db: Session) -> list[RankingItem]:
         if not zones:
             continue
         meta = (loc.osm_context or {}).get("analysis_meta") or {}
-        if meta.get("schema_version") == 2 and meta.get("aoi_scores"):
+        if meta.get("schema_version", 0) >= 2 and meta.get("aoi_scores"):
             sc = meta["aoi_scores"]
             h_score = int(sc["health_score"])
             s_level = str(sc["stress_level"])

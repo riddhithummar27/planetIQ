@@ -121,6 +121,54 @@ def compute_india_cpcb_naqi(
     return round(min(500.0, max(sub_indices)), 0)
 
 
+def compute_eu_eaqi(
+    pm2_5: float,
+    pm10: float = 0.0,
+    no2_ugm3: float = 0.0,
+    so2_ugm3: float = 0.0,
+) -> float:
+    """Compute official European Air Quality Index (EU EAQI 0-100+) using EEA pollutant bands."""
+    pm25_bp = [
+        (0.0, 10.0, 0, 20),
+        (10.0, 20.0, 20, 40),
+        (20.0, 25.0, 40, 60),
+        (25.0, 50.0, 60, 80),
+        (50.0, 75.0, 80, 100),
+        (75.0, 800.0, 100, 500),
+    ]
+    pm10_bp = [
+        (0.0, 20.0, 0, 20),
+        (20.0, 40.0, 20, 40),
+        (40.0, 50.0, 40, 60),
+        (50.0, 100.0, 60, 80),
+        (100.0, 150.0, 80, 100),
+        (150.0, 1200.0, 100, 500),
+    ]
+    no2_bp = [
+        (0.0, 40.0, 0, 20),
+        (40.0, 90.0, 20, 40),
+        (90.0, 120.0, 40, 60),
+        (120.0, 230.0, 60, 80),
+        (230.0, 340.0, 80, 100),
+        (340.0, 1000.0, 100, 500),
+    ]
+    so2_bp = [
+        (0.0, 100.0, 0, 20),
+        (100.0, 200.0, 20, 40),
+        (200.0, 350.0, 40, 60),
+        (350.0, 500.0, 60, 80),
+        (500.0, 750.0, 80, 100),
+        (750.0, 1250.0, 100, 500),
+    ]
+    sub_indices = [
+        _piecewise_aqi(pm2_5, pm25_bp),
+        _piecewise_aqi(pm10, pm10_bp),
+        _piecewise_aqi(no2_ugm3, no2_bp),
+        _piecewise_aqi(so2_ugm3, so2_bp),
+    ]
+    return round(min(500.0, max(sub_indices)), 0)
+
+
 def _epa_category(us_aqi: float) -> str:
     if us_aqi <= 50:
         return "Good (US EPA)"
@@ -200,10 +248,10 @@ async def fetch_ground_air_quality(lat: float, lon: float) -> GroundAirQuality:
 
         pm25 = _mean_or_cur("pm2_5", 18.0)
         pm10 = _mean_or_cur("pm10", 30.0)
-        eu_aqi = _mean_or_cur("european_aqi", 45.0)
         no2 = _mean_or_cur("nitrogen_dioxide", 20.0)
         so2 = _mean_or_cur("sulphur_dioxide", 8.0)
         co = _mean_or_cur("carbon_monoxide", 300.0)
+        eu_aqi = compute_eu_eaqi(pm25, pm10, no2, so2)
         source_label = "Open-Meteo Copernicus CAMS (0.4 deg model)"
         avg_period = "30-day Copernicus CAMS hourly mean"
         obs_time = str(cur.get("time") or "")

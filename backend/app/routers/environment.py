@@ -30,6 +30,7 @@ from app.schemas import (
 )
 from app.services.air_quality_service import (
     _epa_category,
+    compute_eu_eaqi,
     compute_india_cpcb_naqi,
     compute_us_epa_aqi,
     fetch_ground_air_quality,
@@ -105,7 +106,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 2
+            meta.get("schema_version") == 3
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
             and int(meta.get("target_year", 0)) == req.year
         ):
@@ -133,9 +134,21 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             mean_t, rain_mm, _ = climate_archive[pt.year]
             pt.air_temp_c = mean_t
             pt.rainfall_mm = rain_mm
-    resolved = await reverse_geocode(req.lat, req.lon) if not req.display_name else None
-    display_name = req.display_name or (resolved.display_name if resolved else req.name)
-    country = resolved.country if resolved else ""
+
+    is_coord_placeholder = (
+        not req.display_name
+        or req.display_name.startswith(("Coordinates ", "Area ", "Unresolved coordinate"))
+        or req.name.startswith(("Area ", "Coordinates ", "My Location "))
+    )
+    resolved = await reverse_geocode(req.lat, req.lon) if is_coord_placeholder else None
+    if resolved and not resolved.name.startswith("Location "):
+        place_name = resolved.name if req.name.startswith(("Area ", "Coordinates ", "My Location ")) else req.name
+        display_name = resolved.display_name
+        country = resolved.country
+    else:
+        place_name = req.name
+        display_name = req.display_name or req.name
+        country = resolved.country if resolved else ""
 
     soil_wet = power_clim.get("soil_wetness_index")
     zone_records: list[dict] = []
@@ -152,7 +165,9 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         metrics.india_cpcb_naqi = compute_india_cpcb_naqi(
             metrics.pm25, metrics.pm10, aq.nitrogen_dioxide, aq.sulphur_dioxide, aq.carbon_monoxide
         )
-        metrics.european_aqi = round(aq.european_aqi * local_factor, 0)
+        metrics.european_aqi = compute_eu_eaqi(
+            metrics.pm25, metrics.pm10, aq.nitrogen_dioxide, aq.sulphur_dioxide
+        )
         metrics.aqi = metrics.us_epa_aqi
         metrics.aqi_category = _epa_category(metrics.us_epa_aqi)
         metrics.aqi_source = aq.source_label
@@ -177,7 +192,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     aoi_metrics.pm10 = round(aq.pm10, 1)
     aoi_metrics.us_epa_aqi = aq.us_epa_aqi
     aoi_metrics.india_cpcb_naqi = aq.india_cpcb_naqi
-    aoi_metrics.european_aqi = round(aq.european_aqi, 0)
+    aoi_metrics.european_aqi = aq.european_aqi
     aoi_metrics.aqi = aq.us_epa_aqi
     aoi_metrics.aqi_category = aq.aqi_category
     aoi_metrics.aqi_source = aq.source_label
@@ -206,11 +221,11 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             pt.pollution_score = aoi_scores.pollution_score
             pt.health_score = aoi_scores.health_score
 
-    recs = generate_recommendations(req.name, aoi_metrics, aoi_scores)
-    alerts = detect_alerts(req.name, aoi_metrics, aoi_scores, history)
+    recs = generate_recommendations(place_name, aoi_metrics, aoi_scores)
+    alerts = detect_alerts(place_name, aoi_metrics, aoi_scores, history)
 
     analysis_meta = {
-        "schema_version": 2,
+        "schema_version": 3,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,
@@ -223,7 +238,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
 
     saved = save_location_analysis(
         db,
-        name=req.name,
+        name=place_name,
         display_name=display_name,
         country=country,
         lat=req.lat,
@@ -323,6 +338,19 @@ def export_report(
     a = build_analysis_response(db, loc)
     forecasts = model_suite.forecast(a.metrics, a.history, a.scores)
 
+    other_pct = round(max(0.0, 100.0 - a.metrics.tree_ratio_pct - a.metrics.water_ratio_pct - a.metrics.built_ratio_pct), 1)
+    if a.metrics.water_ratio_pct >= 65.0:
+        formula_line = (
+            f"0.55 x Water ({a.scores.water_score}) + 0.45 x Pollution ({a.scores.pollution_score}) "
+            f"= {a.scores.health_score}/100"
+        )
+    else:
+        raw_mean = (a.scores.water_score + a.scores.vegetation_score + a.scores.pollution_score) / 3.0
+        formula_line = (
+            f"Equal-weighted mean of Water ({a.scores.water_score}), Vegetation ({a.scores.vegetation_score}), "
+            f"and Pollution ({a.scores.pollution_score}) = {raw_mean:.1f} -> {a.scores.health_score}/100"
+        )
+
     lines = [
         "PlanetIQ — Global Environmental Intelligence Report (Research Prototype)",
         "======================================================================",
@@ -333,21 +361,23 @@ def export_report(
         f"Full Data Stack: {a.data_source}",
         "",
         f"Overall Environmental Health Score: {a.scores.health_score}/100 ({a.scores.stress_label} [{a.scores.stress_level.upper()}])",
-        f"  - 10m Dynamic World Land Ratios: Tree={a.metrics.tree_ratio_pct:.1f}% | Water={a.metrics.water_ratio_pct:.1f}% | Built-up={a.metrics.built_ratio_pct:.1f}%",
+        f"  - 10m Dynamic World Land Ratios: Tree={a.metrics.tree_ratio_pct:.1f}% | Water={a.metrics.water_ratio_pct:.1f}% | Built-up={a.metrics.built_ratio_pct:.1f}% | Other (Crops/Bare/Grass)={other_pct:.1f}%",
         f"  - Water Analysis Score:      {a.scores.water_score}/100 (NDWI={a.metrics.ndwi:.3f}, MNDWI={a.metrics.mndwi:.3f})",
         f"  - Vegetation Analysis Score: {a.scores.vegetation_score}/100 (NDVI={a.metrics.ndvi:.3f}, EVI={a.metrics.evi:.3f}, LST={a.metrics.lst_c:.1f} C)",
         f"  - Pollution Analysis Score:  {a.scores.pollution_score}/100 (PM2.5={a.metrics.pm25:.1f} ug/m3, US EPA AQI={a.metrics.us_epa_aqi:.0f}, India CPCB NAQI={a.metrics.india_cpcb_naqi:.0f}, EU EAQI={a.metrics.european_aqi:.0f}, S5P NO2={a.metrics.no2_umol_m2:.1f} umol/m2)",
+        f"  - Composite Score Formula:   {formula_line}",
         "",
         "Key Classification Reasons:",
         *[f"  * {r}" for r in a.reasons],
         "",
         "Historical Observations (Consistent AOI Spatial Extent & Annual Dynamic World 10m):",
+        f"  * Note: 2020-2024 pollution sub-scores use Sentinel-5P TROPOMI columns only; {a.observed_year} incorporates ground-level CAMS PM2.5/PM10.",
         *[
-            f"  * {h.year}: Health={h.health_score}/100, NDVI={h.ndvi:.3f}, MNDWI={h.mndwi:.3f}, Tree={h.tree_ratio_pct:.1f}%, Water={h.water_ratio_pct:.1f}%, LST={h.lst_c:.1f} C, NO2={h.no2_umol_m2:.1f}"
+            f"  * {h.year}: Health={h.health_score}/100, NDVI={h.ndvi:.3f}, MNDWI={h.mndwi:.3f}, Tree={h.tree_ratio_pct:.1f}%, Water={h.water_ratio_pct:.1f}%, LST={h.lst_c:.1f} C, NO2={h.no2_umol_m2:.1f} umol/m2"
             for h in a.history
         ],
         "",
-        "Future Scenario Predictions (XGBoost + Random Forest Decision-Support Estimates):",
+        "Future Scenario Projections (Annualized Trend & Intervention Sensitivity Model):",
         *[
             f"  * {f.horizon_years}y ({f.scenario}): Health={f.projected_health_score}/100, Veg={f.vegetation_change_pct:+.1f}%, Water={f.water_change_pct:+.1f}%, Air={f.pollution_change_pct:+.1f}%"
             for f in forecasts

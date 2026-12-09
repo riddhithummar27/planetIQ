@@ -1181,7 +1181,12 @@ function App() {
                         </p>
                       )}
                       <div className="score-foot">
-                        <span>{analysis?.data_source} · Research decision-support prototype (not an official regulatory agency).</span>
+                        <span>
+                          {(activeMetrics?.water_ratio_pct ?? 0) >= 65
+                            ? `Formula: 0.55×Water (${activeScores.water_score}) + 0.45×Pollution (${activeScores.pollution_score}) = ${activeScores.health_score}/100`
+                            : `Formula: (Water ${activeScores.water_score} + Vegetation ${activeScores.vegetation_score} + Pollution ${activeScores.pollution_score}) / 3 = ${activeScores.health_score}/100`}{' '}
+                          · {analysis?.data_source} · Research decision-support prototype.
+                        </span>
                       </div>
                     </div>
                     <div className="score-ring-wrap">
@@ -1491,7 +1496,7 @@ function App() {
                       <div className="map-metric" key={m.name}><span>{m.name}</span><b>{m.value}<small>/100</small></b></div>
                     ))}
                       <div className="map-metric"><span>TREE / BUILT / WATER</span><b>{activeMetrics.tree_ratio_pct.toFixed(1)}%<small> / {activeMetrics.built_ratio_pct.toFixed(1)}% / {activeMetrics.water_ratio_pct.toFixed(1)}%</small></b></div>
-                      <div className="map-metric"><span>AIR QUALITY (PM2.5 &amp; AQI)</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ · EPA {Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)} · CPCB {Math.round(activeMetrics.india_cpcb_naqi ?? 0)}</small></b></div>
+                      <div className="map-metric"><span>AIR QUALITY (PM2.5 &amp; AQI)</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ · EPA {Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)} · CPCB {Math.round(activeMetrics.india_cpcb_naqi ?? 0)} · EU {Math.round(activeMetrics.european_aqi ?? 0)}</small></b></div>
                       <div className="map-metric"><span>LAND SURFACE TEMP</span><b>{activeMetrics.lst_c.toFixed(1)}<small> °C</small></b></div>
                     <div className="map-metric"><span>OSM CONTEXT</span><b>{analysis?.osm_context.green_features ?? 0}<small> parks · {analysis?.osm_context.water_features ?? 0} water</small></b></div>
                   </>
@@ -1864,7 +1869,7 @@ function App() {
                       )}
                       <div className="forecast-caveat">
                         <CircleHelp size={14} />
-                        <span><b>Model:</b> {activeForecast?.model_used ?? 'XGBoost Regressor + Random Forest Classifier'}. Compares baseline continuation against tree planting, water conservation, and emission controls.</span>
+                        <span><b>Model:</b> {activeForecast?.model_used ?? 'Annualized Trend & Intervention Sensitivity + XGBoost Baseline'}. Compares non-linear drift continuation against tree planting, water conservation, and emission controls.</span>
                       </div>
 
                       {predictions?.policy_research && (

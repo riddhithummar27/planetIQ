@@ -28,8 +28,9 @@ from app.engine.preprocessing import (
 from app.engine.scoring import classify_ehi, compute_ehi, compute_priority_index
 from app.main import app
 from app.schemas import SpectralMetrics
-from app.services.air_quality_service import compute_india_cpcb_naqi, compute_us_epa_aqi
+from app.services.air_quality_service import compute_eu_eaqi, compute_india_cpcb_naqi, compute_us_epa_aqi
 from app.services.gee_service import compute_aoi_mean_metrics
+from app.services.ml_models import model_suite
 
 
 def test_ndvi_ndwi_mndwi_exact_formulas():
@@ -270,9 +271,32 @@ def test_us_epa_and_india_cpcb_aqi_breakpoints():
     assert us_epa == 156.0
     assert 105.0 <= cpcb <= 112.0
 
+    # EU EAQI mathematical consistency benchmark: PM2.5 = 59.7 -> Very Poor (80-100), exact value = 88
+    assert compute_eu_eaqi(pm2_5=59.7) == 88.0
+
     # Good baseline check
     assert compute_us_epa_aqi(pm2_5=6.0) < 50.0
     assert compute_india_cpcb_naqi(pm2_5=15.0) < 50.0
+    assert compute_eu_eaqi(pm2_5=8.0) < 20.0
+
+
+def test_reconciled_composite_score_and_nonlinear_forecast():
+    m = SpectralMetrics(
+        ndvi=0.297, evi=0.167, ndwi=-0.351, mndwi=-0.358, lst_c=36.1,
+        no2_umol_m2=61.7, so2_umol_m2=40.0, co_mmol_m2=26.0, aerosol_index=0.2,
+        urban_fraction=0.613, tree_ratio_pct=12.1, water_ratio_pct=0.1, built_ratio_pct=61.3,
+        pm25=59.7, pm10=92.0, aqi=154.0, us_epa_aqi=154.0, india_cpcb_naqi=100.0, european_aqi=88.0,
+    )
+    scores, _ = model_suite.evaluate(m)
+    expected_mean = round((scores.water_score + scores.vegetation_score + scores.pollution_score) / 3.0)
+    assert scores.health_score == expected_mean
+
+    forecasts = model_suite.forecast(m, [], scores)
+    assert all("Annualized Trend" in f.model_used for f in forecasts)
+    no_2 = next(f for f in forecasts if f.horizon_years == 2 and f.scenario == "no_action")
+    no_10 = next(f for f in forecasts if f.horizon_years == 10 and f.scenario == "no_action")
+    # Verify non-linear saturation (10y change < 5x 2y change)
+    assert abs(no_10.vegetation_change_pct) < abs(no_2.vegetation_change_pct) * 4.5
 
 
 def test_aoi_mean_preserves_zero_water_and_consistency():
