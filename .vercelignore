@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.postgres/
+.tools/
+.npm-cache/
+.vercel/
+.env*
+backend/.venv/
+backend/.tmp/
+backend/.env*
+backend/models/*.joblib
+backend/__pycache__/
+**/__pycache__/
+.pytest_cache/
