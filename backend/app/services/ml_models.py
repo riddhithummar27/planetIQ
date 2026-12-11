@@ -28,16 +28,28 @@ def _clamp_score(value: float) -> int:
     return int(round(max(5.0, min(98.0, value))))
 
 
+def _epa_aqi_burden(aqi_val: float) -> float:
+    """Map US EPA AQI (0-500) onto smooth 0-98% health burden aligned to EPA tiers."""
+    a = max(0.0, float(aqi_val))
+    if a <= 50.0:
+        return a * 0.36
+    if a <= 100.0:
+        return 18.0 + (a - 50.0) * 0.52
+    if a <= 200.0:
+        return 44.0 + (a - 100.0) * 0.44
+    return min(98.0, 88.0 + (a - 200.0) * 0.05)
+
+
 def compute_pollution_burden_pct(m: SpectralMetrics) -> float:
     """Compute a 0-100% air pollution burden combining ground PM2.5/AQI + Sentinel-5P gases."""
     pm25_norm = min(100.0, (max(0.0, m.pm25) / 75.0) * 100.0) if m.pm25 > 0 else 0.0
-    aqi_norm = min(100.0, (max(0.0, m.aqi) / 180.0) * 100.0) if m.aqi > 0 else 0.0
+    aqi_norm = _epa_aqi_burden(m.us_epa_aqi or m.aqi) if (m.us_epa_aqi or m.aqi) > 0 else 0.0
     no2_norm = min(100.0, (max(0.0, m.no2_umol_m2) / 180.0) * 100.0)
     so2_norm = min(100.0, (max(0.0, m.so2_umol_m2) / 250.0) * 100.0)
     aer_norm = min(100.0, max(0.0, m.aerosol_index + 0.5) / 2.5 * 100.0)
 
-    if m.pm25 > 0 or m.aqi > 0:
-        burden = 0.34 * pm25_norm + 0.26 * aqi_norm + 0.24 * no2_norm + 0.08 * so2_norm + 0.08 * aer_norm
+    if m.pm25 > 0 or (m.us_epa_aqi or m.aqi) > 0:
+        burden = 0.32 * pm25_norm + 0.32 * aqi_norm + 0.22 * no2_norm + 0.07 * so2_norm + 0.07 * aer_norm
     else:
         burden = 0.58 * no2_norm + 0.22 * so2_norm + 0.20 * aer_norm
     return round(max(2.0, min(98.0, burden)), 1)
@@ -45,19 +57,27 @@ def compute_pollution_burden_pct(m: SpectralMetrics) -> float:
 
 def compute_component_scores(m: SpectralMetrics) -> tuple[int, int, int]:
     """Derive Water, Tree/Vegetation, and Clean-Air scores (0-100) from real ratios + indices."""
-    # Water score combines 10m WorldCover water ratio + NDWI/MNDWI moisture signal
+    # Water score: calibrate 10m Dynamic World open water fraction smoothly so coastal/lakeside parks aren't penalized by tree NDWI
     water_from_spectral = 52.0 + max(m.ndwi, m.mndwi) * 75.0
-    if m.water_ratio_pct > 0.0:
-        water_from_cover = min(98.0, 35.0 + m.water_ratio_pct * 0.9)
-        water_score = _clamp_score(0.55 * water_from_cover + 0.45 * water_from_spectral)
+    if m.water_ratio_pct >= 2.0:
+        water_from_cover = min(98.0, 30.0 + 68.0 * (1.0 - math.exp(-0.10 * m.water_ratio_pct)))
+        spec_floor = max(water_from_spectral, 50.0) if m.water_ratio_pct >= 12.0 else water_from_spectral
+        water_score = _clamp_score(0.75 * water_from_cover + 0.25 * spec_floor)
+    elif m.water_ratio_pct > 0.0:
+        water_from_cover = min(98.0, 35.0 + m.water_ratio_pct * 4.0)
+        canopy_moisture = 24.0 + m.tree_ratio_pct * 0.50 if (m.tree_ratio_pct >= 25.0 or m.ndvi >= 0.40) else 0.0
+        base_water = max(0.45 * water_from_cover + 0.55 * water_from_spectral - max(0.0, m.lst_c - 33.0) * 0.6, canopy_moisture)
+        water_score = _clamp_score(base_water)
     else:
-        water_score = _clamp_score(water_from_spectral - max(0.0, m.lst_c - 33.0) * 1.1)
+        canopy_moisture = 24.0 + m.tree_ratio_pct * 0.50 if (m.tree_ratio_pct >= 25.0 or m.ndvi >= 0.40) else 0.0
+        raw_dry_water = water_from_spectral - max(0.0, m.lst_c - 33.0) * 1.1
+        water_score = _clamp_score(max(raw_dry_water, canopy_moisture))
 
-    # Vegetation score combines 10m WorldCover tree/canopy ratio + Sentinel-2 NDVI/EVI
+    # Vegetation score: blend Sentinel-2 NDVI/EVI greenness with 10m tree cover without crushing leaf-off/street trees
     veg_from_spectral = 22.0 + (0.65 * m.ndvi + 0.35 * m.evi) * 110.0
     if m.tree_ratio_pct > 0.0 or m.built_ratio_pct > 0.0:
-        veg_from_cover = 20.0 + m.tree_ratio_pct * 1.15 - m.built_ratio_pct * 0.12
-        vegetation_score = _clamp_score(0.58 * veg_from_cover + 0.42 * veg_from_spectral)
+        veg_from_cover = max(14.0, 22.0 + m.tree_ratio_pct * 1.15 + max(0.0, (m.ndvi - 0.15) * 40.0) - m.built_ratio_pct * 0.06)
+        vegetation_score = _clamp_score(0.45 * veg_from_cover + 0.55 * veg_from_spectral)
     else:
         vegetation_score = _clamp_score(veg_from_spectral - m.urban_fraction * 14.0)
 

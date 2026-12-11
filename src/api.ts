@@ -10,8 +10,11 @@ import type {
   SearchResult,
 } from './types'
 
+const API_BASE = ((import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL || '').replace(/\/+$/, '')
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init)
+  const target = url.startsWith('http') ? url : `${API_BASE}${url}`
+  const resp = await fetch(target, init)
   if (!resp.ok) {
     let detail = `Request failed (${resp.status})`
     try {
@@ -73,7 +76,7 @@ export function compareLocations(locationA: string, locationB: string): Promise<
 }
 
 export function exportReportUrl(locationName: string): string {
-  return `/api/reports/export?location_name=${encodeURIComponent(locationName)}`
+  return `${API_BASE}/api/reports/export?location_name=${encodeURIComponent(locationName)}`
 }
 
 export function scanLiveDetection(payload: {

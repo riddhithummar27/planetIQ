@@ -1,6 +1,9 @@
 """Google Earth Engine satellite processing service (Sentinel-2, Landsat, Sentinel-5P)."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 from typing import Any
 import ee
 from app.config import settings
@@ -32,9 +35,23 @@ def initialize_gee() -> tuple[bool, str]:
 
     try:
         key_path = settings.gee_service_account_key.strip()
+        raw_creds = settings.gee_credentials_json.strip()
         if key_path:
             creds = ee.ServiceAccountCredentials(None, key_file=key_path)
             ee.Initialize(credentials=creds, project=project)
+        elif raw_creds:
+            decoded = raw_creds
+            if not decoded.startswith("{"):
+                decoded = base64.b64decode(decoded).decode("utf-8")
+            cred_obj = json.loads(decoded)
+            if cred_obj.get("type") == "service_account":
+                creds = ee.ServiceAccountCredentials(cred_obj["client_email"], key_data=decoded)
+                ee.Initialize(credentials=creds, project=project)
+            else:
+                ee_cfg = Path.home() / ".config" / "earthengine"
+                ee_cfg.mkdir(parents=True, exist_ok=True)
+                (ee_cfg / "credentials").write_text(decoded, encoding="utf-8")
+                ee.Initialize(project=project)
         else:
             ee.Initialize(project=project)
         _gee_initialized = True

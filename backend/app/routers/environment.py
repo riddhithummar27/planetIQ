@@ -117,7 +117,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 4
+            meta.get("schema_version") == 6
             and abs(existing.latitude - req.lat) < 0.0015
             and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
@@ -243,7 +243,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     alerts = detect_alerts(place_name, aoi_metrics, aoi_scores, history)
 
     analysis_meta = {
-        "schema_version": 4,
+        "schema_version": 6,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,

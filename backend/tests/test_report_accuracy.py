@@ -235,3 +235,41 @@ def test_report_single_source_of_truth_and_monotonicity():
     rendered = report.render_report()
     assert "High impervious built-up share (65.5%) offsets riverfront/surface water presence (21.2%, composite MNDWI -0.20)" in rendered
     assert "Composite Score Formula:   Equal-weighted mean of Water (47), Vegetation (31), and Pollution (36) = 38.0 -> 38/100" in rendered
+
+
+def test_global_multi_biome_calibration_ordering():
+    # Vancouver Stanley Park real-world satellite profile must classify GREEN (>= 70)
+    stanley_park = SpectralMetrics(
+        ndvi=0.5672, evi=0.38, ndwi=-0.269, mndwi=-0.269, lst_c=16.29,
+        no2_umol_m2=35.0, so2_umol_m2=25.0, co_mmol_m2=20.0, aerosol_index=0.0,
+        urban_fraction=0.042, tree_ratio_pct=71.1, water_ratio_pct=24.5, built_ratio_pct=4.2,
+        other_ratio_pct=0.2, pm25=11.2, pm10=18.0, aqi=55.0, us_epa_aqi=55.0, india_cpcb_naqi=25.0, european_aqi=22.0,
+    )
+    sp_scores, _ = model_suite.evaluate(stanley_park)
+    assert sp_scores.stress_level == "green"
+    assert sp_scores.health_score >= 70
+    assert sp_scores.water_score >= 70
+
+    # Delhi Anand Vihar real-world pollution hotspot must classify RED (< 40)
+    delhi = SpectralMetrics(
+        ndvi=0.2355, evi=0.14, ndwi=-0.25, mndwi=-0.2739, lst_c=32.61,
+        no2_umol_m2=130.0, so2_umol_m2=95.0, co_mmol_m2=40.0, aerosol_index=1.2,
+        urban_fraction=0.966, tree_ratio_pct=3.4, water_ratio_pct=0.0, built_ratio_pct=96.6,
+        other_ratio_pct=0.0, pm25=120.5, pm10=180.0, aqi=197.0, us_epa_aqi=197.0, india_cpcb_naqi=301.0, european_aqi=125.0,
+    )
+    dl_scores, _ = model_suite.evaluate(delhi)
+    assert dl_scores.stress_level == "red"
+    assert dl_scores.health_score < 40
+    assert sp_scores.health_score > dl_scores.health_score + 40
+
+    # Intact closed-canopy rainforest (e.g. Amazon Ducke Reserve: Tree=100%, NDWI=-0.55) must classify GREEN (>= 75)
+    rainforest = SpectralMetrics(
+        ndvi=0.84, evi=0.58, ndwi=-0.58, mndwi=-0.52, lst_c=27.0,
+        no2_umol_m2=18.0, so2_umol_m2=20.0, co_mmol_m2=22.0, aerosol_index=-0.1,
+        urban_fraction=0.02, tree_ratio_pct=100.0, water_ratio_pct=0.0, built_ratio_pct=0.0,
+        other_ratio_pct=0.0, pm25=25.0, pm10=32.0, aqi=80.0, us_epa_aqi=80.0, india_cpcb_naqi=42.0, european_aqi=60.0,
+    )
+    rf_scores, _ = model_suite.evaluate(rainforest)
+    assert rf_scores.stress_level == "green"
+    assert rf_scores.health_score >= 75
+    assert rf_scores.water_score >= 70

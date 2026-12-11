@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: planetiq-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: GEE_PROJECT_ID
+        sync: false
+      - key: GEE_CREDENTIALS_JSON
+        sync: false
+      - key: CORS_ORIGINS
+        value: http://localhost:5173
+      - key: CORS_ORIGIN_REGEX
+        value: https://.*\.vercel\.app
+      - key: WAQI_TOKEN
+        sync: false
