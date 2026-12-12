@@ -29,6 +29,7 @@ from app.schemas import (
     RankingItem,
     SearchResult,
     ServiceStatus,
+    SpectralMetrics,
 )
 from app.services.air_quality_service import (
     _epa_category,
