@@ -70,10 +70,15 @@ class SpectralMetrics(BaseModel):
     us_epa_aqi: float = 0.0
     india_cpcb_naqi: float = 0.0
     european_aqi: float = 0.0
+    eu_eaqi_category: str = ""
     aqi_category: str = ""
     aqi_basis: str = "24h-equivalent from full-year mean"
     aqi_source: str = "Open-Meteo Copernicus CAMS (CC BY 4.0)"
     soil_wetness_index: float | None = None
+    era5_precip_mm: float | None = None
+    era5_evap_mm: float | None = None
+    era5_water_balance_mm: float | None = None
+    meta_canopy_pct: float | None = None
     # Harmonized EO & hydrological context
     rural_lst_c: float | None = None
     lst_anomaly_c: float = 0.0
@@ -160,7 +165,6 @@ class HistoricalPoint(BaseModel):
     tree_ratio_pct: float = 0.0
     water_ratio_pct: float = 0.0
     built_ratio_pct: float = 0.0
-    other_ratio_pct: float = 0.0
     other_ratio_pct: float = 0.0
     air_temp_c: float = 0.0
     rainfall_mm: float = 0.0

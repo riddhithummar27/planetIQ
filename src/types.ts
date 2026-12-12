@@ -61,10 +61,15 @@ export interface SpectralMetrics {
   us_epa_aqi?: number
   india_cpcb_naqi?: number
   european_aqi?: number
+  eu_eaqi_category?: string
   aqi_category?: string
   aqi_basis?: string
   aqi_source?: string
   soil_wetness_index?: number | null
+  era5_precip_mm?: number | null
+  era5_evap_mm?: number | null
+  era5_water_balance_mm?: number | null
+  meta_canopy_pct?: number | null
   rural_lst_c?: number | null
   lst_anomaly_c?: number
   jrc_water_occurrence_pct?: number

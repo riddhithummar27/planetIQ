@@ -121,7 +121,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 7
+            meta.get("schema_version") == 8
             and abs(existing.latitude - req.lat) < 0.0015
             and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
@@ -151,6 +151,8 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         raise HTTPException(status_code=502, detail=f"Google Earth Engine query failed: {exc}") from exc
     annual_rain_mm = float(power_clim.get("baseline_rain_mm") or 0.0) or None
     mean_air_temp_c = float(power_clim.get("baseline_temp_c") or 0.0) or None
+    era5_mt = eo_provenance.get("era5_monthly_temp_c") or None
+    era5_mp = eo_provenance.get("era5_monthly_precip_mm") or None
     for pt in history:
         if pt.year in climate_archive:
             mean_t, rain_mm, _ = climate_archive[pt.year]
@@ -191,6 +193,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         metrics.european_aqi = compute_eu_eaqi(
             metrics.pm25, metrics.pm10, aq.nitrogen_dioxide, aq.sulphur_dioxide
         )
+        metrics.eu_eaqi_category = aq.eu_eaqi_category
         metrics.aqi = metrics.us_epa_aqi
         metrics.aqi_category = _epa_category(metrics.us_epa_aqi)
         metrics.aqi_basis = aq.aqi_basis
@@ -206,6 +209,8 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             lat=req.lat,
             annual_rain_mm=annual_rain_mm,
             mean_air_temp_c=mean_air_temp_c,
+            monthly_temp_c=era5_mt,
+            monthly_precip_mm=era5_mp,
             include_surface_aq=True,
         )
         zone_records.append(
@@ -226,6 +231,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     aoi_metrics.us_epa_aqi = aq.us_epa_aqi
     aoi_metrics.india_cpcb_naqi = aq.india_cpcb_naqi
     aoi_metrics.european_aqi = aq.european_aqi
+    aoi_metrics.eu_eaqi_category = aq.eu_eaqi_category
     aoi_metrics.aqi = aq.us_epa_aqi
     aoi_metrics.aqi_category = aq.aqi_category
     aoi_metrics.aqi_basis = aq.aqi_basis
@@ -240,6 +246,8 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         lat=req.lat,
         annual_rain_mm=annual_rain_mm,
         mean_air_temp_c=mean_air_temp_c,
+        monthly_temp_c=era5_mt,
+        monthly_precip_mm=era5_mp,
         include_surface_aq=True,
     )
     overall_health_score = compute_overall_health_score(
@@ -284,6 +292,8 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             lat=req.lat,
             annual_rain_mm=annual_rain_mm,
             mean_air_temp_c=mean_air_temp_c,
+            monthly_temp_c=era5_mt,
+            monthly_precip_mm=era5_mp,
             include_surface_aq=False,
         )
         pt.water_score = pt_scores.water_score
@@ -302,6 +312,8 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         **eo_provenance,
         "koppen_class": aoi_metrics.koppen_class,
         "koppen_group": aoi_metrics.koppen_group,
+        "meta_canopy_pct": aoi_metrics.meta_canopy_pct,
+        "eu_eaqi_category": aoi_metrics.eu_eaqi_category,
         "cams_domain": aq.cams_domain,
         "cams_resolution_km": aq.cams_resolution_km,
         "cams_snapped_lat": aq.cams_snapped_lat,
@@ -325,7 +337,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     }
 
     analysis_meta = {
-        "schema_version": 7,
+        "schema_version": 8,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,
@@ -492,6 +504,7 @@ async def export_report(
             for f in forecasts
             if f.horizon_years in (2, 5, 10)
         ],
+        provenance=a.provenance,
     )
     safe_slug = re.sub(r"[^a-z0-9-]+", "-", a.name.lower()).strip("-") or "report"
     if format == "txt":

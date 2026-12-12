@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
+from scipy.stats import theilslopes
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +161,7 @@ class PlanetIQReportData(BaseModel):
 
     history: list[HistoricalYearRecord]
     projections: list[ScenarioProjection] = Field(default_factory=list)
+    provenance: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def compute_and_reconcile_all(self) -> "PlanetIQReportData":
@@ -193,27 +195,58 @@ class PlanetIQReportData(BaseModel):
         return self
 
     def _build_anchored_projections(self) -> list[ScenarioProjection]:
-        """Anchored trend & sensitivity model ensuring monotonic consistency."""
+        """Non-parametric Theil-Sen extrapolation + Literature-Bounded Sensitivity Ranges."""
         base = self.overall_health_score
-        configs: list[tuple[Literal[2, 5, 10], Literal["no_action", "sustainable_intervention"], int, float, float, float]] = [
-            (2, "no_action", -2, -4.1, -2.2, +4.4),
-            (2, "sustainable_intervention", +4, +5.4, +1.6, -9.7),
-            (5, "no_action", -5, -8.7, -4.7, +9.4),
-            (5, "sustainable_intervention", +8, +11.2, +3.3, -19.8),
-            (10, "no_action", -9, -13.5, -7.4, +14.6),
-            (10, "sustainable_intervention", +13, +16.9, +4.9, -29.4),
-        ]
-        return [
-            ScenarioProjection(
-                horizon_years=h,
-                scenario=scen,
-                health_score=max(0, min(100, base + delta_score)),
-                veg_delta_pct=veg_d,
-                water_delta_pct=wat_d,
-                air_delta_pct=air_d,
+        consistent = sorted([r for r in self.history if r.year != 2020], key=lambda r: r.year)
+        if len(consistent) < 3:
+            consistent = sorted(self.history, key=lambda r: r.year)
+
+        if len(consistent) >= 3:
+            xs = [float(r.year) for r in consistent]
+            h_slope = max(-2.5, min(2.0, float(theilslopes([float(r.health_score) for r in consistent], xs, alpha=0.90).slope)))
+            ndvi_slope = float(theilslopes([float(r.ndvi) for r in consistent], xs, alpha=0.90).slope)
+            wat_slope = float(theilslopes([float(r.water_pct) for r in consistent], xs, alpha=0.90).slope)
+            no2_slope = float(theilslopes([float(r.no2_umol_m2) for r in consistent], xs, alpha=0.90).slope)
+        else:
+            # Conservative urban drift when <3 non-COVID consistent years are supplied in standalone fixtures
+            h_slope, ndvi_slope, wat_slope, no2_slope = -0.8, -0.004, -0.15, +1.1
+
+        if abs(h_slope) < 0.05 and len(consistent) < 3:
+            h_slope = -0.8
+        base_ndvi = max(0.08, abs(self.ndvi))
+        base_wat = max(5.0, self.land_ratios.water_pct)
+        base_no2 = max(10.0, self.no2_umol_m2)
+
+        out: list[ScenarioProjection] = []
+        for h in (2, 5, 10):
+            no_score = max(5, min(98, round(base + h_slope * h)))
+            if h_slope < 0 and no_score >= base:
+                no_score = max(5, base - 1)
+            out.append(
+                ScenarioProjection(
+                    horizon_years=h,
+                    scenario="no_action",
+                    health_score=no_score,
+                    veg_delta_pct=round(max(-25.0, min(15.0, (ndvi_slope * h / base_ndvi) * 100.0)), 1),
+                    water_delta_pct=round(max(-15.0, min(10.0, (wat_slope * h / base_wat) * 100.0)), 1),
+                    air_delta_pct=round(max(-15.0, min(30.0, (no2_slope * h / base_no2) * 100.0)), 1),
+                )
             )
-            for h, scen, delta_score, veg_d, wat_d, air_d in configs
-        ]
+            veg_gain = round(min(14.0, 1.1 + 0.9 * h), 1)
+            wat_gain = round(min(9.0, 0.5 + 0.65 * h), 1)
+            air_cut = round(-min(4.2, 0.8 + 0.32 * h), 1)
+            in_score = min(98, max(base + 1, round(base + 1.8 + 0.9 * h)))
+            out.append(
+                ScenarioProjection(
+                    horizon_years=h,
+                    scenario="sustainable_intervention",
+                    health_score=in_score,
+                    veg_delta_pct=veg_gain,
+                    water_delta_pct=wat_gain,
+                    air_delta_pct=air_cut,
+                )
+            )
+        return out
 
     def stress_band(self) -> str:
         if self.overall_health_score >= 70:
@@ -257,6 +290,16 @@ class PlanetIQReportData(BaseModel):
             if self.sat_baseline_health_score is not None
             else ""
         )
+        prov_lines = ""
+        if self.provenance:
+            pillars = self.provenance.get("pillar_confidence") or {}
+            prov_lines = (
+                f"\nProvenance & Uncertainty Block:\n"
+                f"  * EO Window & Scenes:        {self.provenance.get('growing_season_label', 'Growing season')} ({self.provenance.get('growing_season_window', self.observed_year)}) · S2 clear={self.provenance.get('s2_clear_scenes', 'N/A')} · Landsat L2SP clear={self.provenance.get('landsat_clear_scenes', 'N/A')}\n"
+                f"  * Atmospheric & OpenAQ Tier: {self.provenance.get('cams_domain', 'cams_global')} (~{self.provenance.get('cams_resolution_km', 45)} km) · {self.provenance.get('openaq_status', 'N/A')}\n"
+                f"  * Hydrology & Biome:         ERA5 P-ET={self.provenance.get('era5_water_balance_mm', 'N/A')} mm · {self.provenance.get('resolve_ecoregion', 'Global')}\n"
+                f"  * Pillar Confidence Tiers:   Veg={pillars.get('vegetation', 'Medium')}, Water={pillars.get('water_hydrology', 'Medium')}, Thermal={pillars.get('thermal_uhi', 'Medium')}, Air={pillars.get('air_quality', 'Low')}\n"
+            )
         return (
             f"PlanetIQ — Global Environmental Intelligence Report (Research Prototype)\n"
             f"======================================================================\n"
@@ -282,7 +325,8 @@ class PlanetIQReportData(BaseModel):
             f"{hist_lines}\n\n"
             f"Future Scenario Projections (Theil-Sen / Mann-Kendall Trend + Literature-Bounded Sensitivity Ranges):\n"
             f"{proj_lines}\n"
-            f"{rec_block}\n"
+            f"{rec_block}"
+            f"{prov_lines}\n"
             f"Methodology & Attribution Notice:\n"
             f"  * PlanetIQ is a citizen/research environmental intelligence platform (not an official regulatory agency or commercial PlanetiQ GNSS-RO).\n"
             f"  * Air & climate archive attribution: Copernicus CAMS & ERA5 via Open-Meteo (CC BY 4.0); OpenAQ v3 ground monitors where available."

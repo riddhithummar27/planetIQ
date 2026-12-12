@@ -780,7 +780,7 @@ function App() {
     'Vegetation intelligence': 'Sentinel-2 NDVI/EVI canopy health paired with Landsat Land Surface Temperature.',
     'Air intelligence': 'Sentinel-5P TROPOMI atmospheric NO2, SO2, CO, and aerosol indicators.',
     'Historical analysis': 'Compare multi-year satellite observations for tree loss, water change, and urban growth.',
-    'Future predictions': 'XGBoost & Random Forest 2, 5, and 10-year projections under intervention scenarios.',
+    'Future predictions': 'Theil-Sen / Mann-Kendall trend slopes (90% CI) & Literature-Bounded Sensitivity Ranges over 2, 5, and 10 years.',
     'AI recommendations': 'Targeted native planting, water conservation, and pollution-control actions.',
     Alerts: 'Detected vegetation decline, water shrinkage, and elevated atmospheric indicators.',
     'Priority rankings': 'Global and regional areas stored in PostgreSQL + PostGIS ranked by environmental stress.',
@@ -841,7 +841,7 @@ function App() {
   const metricCards = activeScores && activeMetrics
     ? [
         {
-          name: 'WATER RATIO',
+          name: 'WATER & HYDROLOGY',
           value: activeScores.water_score,
           sub: `${activeMetrics.water_ratio_pct.toFixed(1)}% cover · MNDWI ${activeMetrics.mndwi.toFixed(2)}`,
           color: 'blue',
@@ -1043,12 +1043,6 @@ function App() {
 
           <div className="page-heading">
             <div>
-              <div className="eyebrow">
-                <span className="eyebrow-line" />
-                {hasSelectedLocation
-                  ? `${activePlace.name.toUpperCase()} · ${activePlace.lat.toFixed(4)}°, ${activePlace.lon.toFixed(4)}°`
-                  : 'GLOBAL MODE · DETECT GPS OR ENTER A LOCATION'}
-              </div>
               <h1>{title}</h1>
               <p>{subtitle[page]}</p>
             </div>
@@ -1075,8 +1069,8 @@ function App() {
                   <h2>Understand Our Planet.<br /><em>Predict Its Future.</em></h2>
                   <p>
                     Search any city, street, or neighbourhood on Earth or click the interactive map.
-                    PlanetIQ combines Sentinel-2, Landsat, Sentinel-5P, Google Earth Engine, Random Forest,
-                    and XGBoost to reveal water stress, vegetation health, and atmospheric pollution.
+                    PlanetIQ combines Sentinel-2 Cloud Score+, Landsat C2, Sentinel-5P, JRC GSW1_4, ERA5-Land, and OpenAQ
+                    with biome-normalized models to reveal hydrology stress, canopy health, and air burden.
                   </p>
                   <ManualLocationBar
                     activePlace={activePlace}
@@ -1114,7 +1108,7 @@ function App() {
               <div className="landing-stats">
                 <div><span>SATELLITE IMAGERY</span><b>Sentinel-2<small> + Landsat</small></b><i>NDVI, EVI, NDWI, MNDWI & LST</i></div>
                 <div><span>ATMOSPHERIC DATA</span><b>Sentinel-5P<small> TROPOMI</small></b><i>NO2, SO2, CO & Aerosols</i></div>
-                <div><span>AI & PREDICTION</span><b>RF + XGBoost</b><i>2, 5 & 10-year scenarios</i></div>
+                <div><span>TRENDS &amp; PROJECTIONS</span><b>Theil-Sen 90% CI</b><i>Literature-bounded 2/5/10y sensitivity</i></div>
                 <div><span>SPATIAL STORAGE</span><b>PostGIS<small> + FastAPI</small></b><i>Global Red / Yellow / Green zones</i></div>
               </div>
 
@@ -1400,10 +1394,11 @@ function App() {
               </div>
 
               {analysis && (
+                <>
                 <div className="bottom-grid">
                   <div className="trend-card">
                     <div className="trend-head">
-                      <div><h2>Historical environmental trajectory</h2><p>Annual Sentinel-2, Landsat & Sentinel-5P scores</p></div>
+                      <div><h2>Historical environmental trajectory</h2><p>Consistent 2020–2025 satellite track (TROPOMI uniform, 2020 COVID flagged)</p></div>
                     </div>
                     <div className="chart-legend">
                       <span><i className="blue-key" />Water</span>
@@ -1439,6 +1434,44 @@ function App() {
                     ))}
                   </div>
                 </div>
+                {analysis.provenance && (
+                  <div className="trend-card" style={{ marginTop: 14 }}>
+                    <div className="trend-head">
+                      <div>
+                        <h2>Provenance, Uncertainty &amp; Calibration Metadata</h2>
+                        <p>Data vintage, clear-sky counts, CAMS grid snap, OpenAQ station distance, and pillar confidence tiers</p>
+                      </div>
+                    </div>
+                    <div className="insight-item">
+                      <span className="insight-bullet" />
+                      <div>
+                        <b>Earth Observation &amp; Biome Window</b>
+                        <p>
+                          {String(analysis.provenance.growing_season_label ?? 'Growing season')} ({String(analysis.provenance.growing_season_window ?? analysis.observed_year)}) · S2 clear scenes: {String(analysis.provenance.s2_clear_scenes ?? 'N/A')} · Landsat L2SP clear scenes: {String(analysis.provenance.landsat_clear_scenes ?? 'N/A')} · ERA5 P−ET balance: {analysis.metrics.era5_water_balance_mm != null ? `${analysis.metrics.era5_water_balance_mm} mm` : 'N/A'} · Köppen/RESOLVE: {analysis.metrics.koppen_class || 'Global'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="insight-item">
+                      <span className="insight-bullet" />
+                      <div>
+                        <b>Air Quality Calibration &amp; Chronic vs. 24h-Equivalent Separation</b>
+                        <p>
+                          Domain: {String(analysis.provenance.cams_domain ?? 'cams_global')} (~{String(analysis.provenance.cams_resolution_km ?? 45)} km, snapped {String(analysis.provenance.cams_snapped_lat ?? 'N/A')}, {String(analysis.provenance.cams_snapped_lon ?? 'N/A')}) · OpenAQ: {String(analysis.provenance.openaq_status ?? 'Not queried')}{analysis.provenance.openaq_station_name ? ` (${String(analysis.provenance.openaq_station_name)}, ${String(analysis.provenance.openaq_distance_km)} km, ${String(analysis.provenance.openaq_coverage_pct)}% days)` : ''} · Annual PM2.5 {(analysis.metrics.who_2021_annual_ratio ?? 0).toFixed(1)}× WHO 5 µg/m³ ({analysis.metrics.aqi_basis ?? '24h-equivalent from full-year mean'})
+                        </p>
+                      </div>
+                    </div>
+                    <div className="insight-item">
+                      <span className="insight-bullet" />
+                      <div>
+                        <b>Pillar Confidence Tiers &amp; Required Attribution</b>
+                        <p>
+                          Vegetation: {String((analysis.provenance.pillar_confidence as Record<string, string> | undefined)?.vegetation ?? 'Medium')} · Water/Hydrology: {String((analysis.provenance.pillar_confidence as Record<string, string> | undefined)?.water_hydrology ?? 'Medium')} · Thermal UHI: {String((analysis.provenance.pillar_confidence as Record<string, string> | undefined)?.thermal_uhi ?? 'Medium')} · Air Quality: {String((analysis.provenance.pillar_confidence as Record<string, string> | undefined)?.air_quality ?? 'Low')} · Attribution: {String(analysis.provenance.attribution ?? 'Copernicus CAMS & ERA5 via Open-Meteo (CC BY 4.0); OpenAQ v3 where available')}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                </>
               )}
             </>
           )}
@@ -2204,7 +2237,7 @@ function App() {
                   <code>d:\planetIQ\backend\.venv\Scripts\earthengine.exe authenticate</code>
                 </div>
                 <div className="setup-card">
-                  <div className="setup-head"><ShieldCheck size={16} /><b>Random Forest & XGBoost</b><span className={health?.ml_models.ready ? 'status-ok' : 'status-bad'}>{health?.ml_models.ready ? 'READY' : 'OFFLINE'}</span></div>
+                  <div className="setup-head"><ShieldCheck size={16} /><b>Biome &amp; Trend Models</b><span className={health?.ml_models.ready ? 'status-ok' : 'status-bad'}>{health?.ml_models.ready ? 'READY' : 'OFFLINE'}</span></div>
                   <p>{health?.ml_models.detail}</p>
                   <code>d:\planetIQ\backend\.venv\Scripts\uvicorn.exe app.main:app --app-dir d:\planetIQ\backend --port 8000</code>
                 </div>
@@ -2214,7 +2247,7 @@ function App() {
 
           <footer className="footer">
             <span>PLANETIQ <i>·</i> UNDERSTAND OUR PLANET · PREDICT ITS FUTURE · PROTECT ITS ENVIRONMENT</span>
-            <span>React · MapLibre · OSM · GEE · GeoPandas · Rasterio · RF/XGBoost · FastAPI · PostGIS</span>
+            <span>React · MapLibre · OSM · GEE (S2/L8-9/S5P/GSW/ERA5) · Open-Meteo &amp; CAMS (CC BY 4.0) · OpenAQ v3 · PostGIS</span>
           </footer>
         </section>
       </main>

@@ -343,8 +343,12 @@ def test_global_multi_biome_calibration_ordering():
     sg_scores, _ = model_suite.evaluate(singapore, lat=1.3521, annual_rain_mm=2160.0, mean_air_temp_c=27.5)
     assert sg_scores.health_score > su_scores.health_score
 
-    # 6. OpenAQ IDW Bias Correction & >=75% Temporal Completeness Guard
-    from app.services.air_quality_service import fuse_openaq_with_cams
+    # 6. OpenAQ IDW Bias Correction & >=75% Temporal Completeness Guard + bbox 50km Tiers
+    from app.services.air_quality_service import _bbox_around_km, fuse_openaq_with_cams
+
+    bbox_str = _bbox_around_km(21.2373, 72.9011, 50.0)
+    b_parts = [float(x) for x in bbox_str.split(",")]
+    assert len(b_parts) == 4 and b_parts[0] < 72.9011 < b_parts[2] and b_parts[1] < 21.2373 < b_parts[3]
 
     cal_pm, st_name, dist_km, cov_pct, tier = fuse_openaq_with_cams(
         61.3,
@@ -358,6 +362,38 @@ def test_global_multi_biome_calibration_ordering():
     assert dist_km == pytest.approx(4.2, abs=0.1)
     assert cov_pct == pytest.approx(82.0, abs=0.1)
     assert cal_pm < 45.0
+
+    # 15-50 km qualified station -> Medium tier; no stations on cams_europe -> Medium; no stations on cams_global -> Low
+    _, _, _, _, tier_med_station = fuse_openaq_with_cams(
+        40.0, [{"name": "Regional Station", "distance_km": 32.0, "coverage_pct": 88.0, "pm25_mean": 28.0}], cams_domain="cams_global"
+    )
+    assert tier_med_station == "Medium"
+    _, _, _, _, tier_med_eu = fuse_openaq_with_cams(12.0, [], cams_domain="cams_europe")
+    assert tier_med_eu == "Medium"
+    _, _, _, _, tier_low_gl = fuse_openaq_with_cams(40.0, [], cams_domain="cams_global")
+    assert tier_low_gl == "Low"
+
+
+def test_era5_land_evaporation_sign_convention():
+    from app.services.gee_service import compute_era5_water_balance_mm
+    from app.services.ml_models import compute_component_scores
+
+    # ERA5-Land stores outgoing evaporation with a NEGATIVE sign in meters
+    p_mm, et_mm, wb_mm = compute_era5_water_balance_mm(total_precip_m=1.150, total_evap_m=-0.850)
+    assert p_mm == pytest.approx(1150.0, abs=0.1)
+    assert et_mm == pytest.approx(850.0, abs=0.1)
+    assert wb_mm == pytest.approx(300.0, abs=0.1)
+
+    humid = SpectralMetrics(
+        ndvi=0.35, evi=0.25, ndwi=-0.1, mndwi=-0.12, lst_c=29.0, no2_umol_m2=25.0,
+        so2_umol_m2=15.0, co_mmol_m2=20.0, aerosol_index=0.1, urban_fraction=0.3,
+        tree_ratio_pct=25.0, water_ratio_pct=5.0, built_ratio_pct=30.0, other_ratio_pct=40.0,
+        era5_water_balance_mm=800.0, soil_wetness_index=0.65,
+    )
+    arid_deficit = humid.model_copy(update={"era5_water_balance_mm": -950.0})
+    w_humid, _, _ = compute_component_scores(humid, lat=21.23)
+    w_arid, _, _ = compute_component_scores(arid_deficit, lat=21.23)
+    assert w_humid > w_arid
 
 
 def test_pdf_dossier_generation_with_charts_and_research(monkeypatch):

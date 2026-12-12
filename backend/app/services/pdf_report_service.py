@@ -987,8 +987,8 @@ def build_environmental_pdf(
     story.append(Spacer(1, 3))
 
     method_notes = [
-        "<b>Vegetation &amp; Biome Normalization:</b> Sentinel-2 SR masked with Cloud Score+ (cs_cdf &gt;= 0.60) &amp; fused with ESA WorldCover v200; scored vs. 1 km Köppen-Geiger &amp; RESOLVE 2017 biome quantiles and rural buffer ΔLST.",
-        "<b>Hydrology &amp; Water Health:</b> Evaluates catchment impervious runoff, JRC/GSW1_4 occurrence change, NASA POWER soil moisture, and inland S2 optical turbidity/NDCI (marine oceans masked).",
+        "<b>Vegetation &amp; Biome Normalization:</b> Sentinel-2 SR masked with Cloud Score+ (cs_cdf &gt;= 0.60), ESA WorldCover v200 &amp; target-year Meta Canopy Height (.mosaic()); scored vs. Beck Köppen-Geiger &amp; RESOLVE 2017 biome quantiles and rural ΔLST.",
+        "<b>Hydrology &amp; Water Health:</b> Evaluates catchment impervious runoff, JRC/GSW1_4 occurrence change, ECMWF ERA5-Land (P - ET) + NASA POWER soil moisture, and inland S2 optical turbidity/NDCI (marine oceans masked).",
         "<b>Air Quality &amp; 2024–2025 Regulatory Indices:</b> Annual PM2.5 evaluated against WHO 2021 (5 µg/m³) &amp; national annual limits; May 2024 US EPA, continuous India CPCB (60–90→100–200), and Revised 2024 EEA EU EAQI (0–5, 5–15, 15–50, 50–90, 90–140) labeled explicitly as 24h-equivalent.",
         "<b>Attribution &amp; Prototype Notice:</b> Air &amp; ERA5 archives via Open-Meteo / Copernicus CAMS (CC BY 4.0) &amp; OpenAQ v3. PlanetIQ is a research intelligence platform (unrelated to commercial PlanetiQ GNSS-RO).",
     ]

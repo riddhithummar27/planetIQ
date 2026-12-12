@@ -122,18 +122,41 @@ def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int =
     return img, col
 
 
+def compute_era5_water_balance_mm(total_precip_m: float, total_evap_m: float) -> tuple[float, float, float]:
+    """
+    Convert ECMWF ERA5-Land monthly precipitation and evaporation sums (in meters) to mm.
+    In ERA5-Land, total_evaporation_sum is negative for outgoing evaporation flux, so
+    ET_mm = max(0, -total_evap_m * 1000) and water_balance_mm = P_mm - ET_mm.
+    """
+    p_mm = max(0.0, float(total_precip_m) * 1000.0)
+    et_mm = max(0.0, -float(total_evap_m) * 1000.0)
+    return round(p_mm, 1), round(et_mm, 1), round(p_mm - et_mm, 1)
+
+
 def _landsat_lst_collection(aoi: ee.Geometry, start: str, end: str) -> ee.ImageCollection:
-    """Compute USGS Landsat 8/9 Collection 2 ST_B10 LST (C) with strict QA_PIXEL bits 0-4 mask."""
+    """Compute USGS Landsat 8/9 Collection 2 L2SP ST_B10 LST (C), skipping L2SR-only scenes."""
     def prep_lst(img: ee.Image) -> ee.Image:
         qa = img.select("QA_PIXEL")
-        # Mask fill(0), dilated cloud(1), cirrus(2), cloud(3), cloud shadow(4)
-        clear = qa.bitwiseAnd(31).eq(0)
+        # Mask fill(0), dilated cloud(1), cirrus(2), cloud(3), cloud shadow(4) and absent ST_B10
+        clear = qa.bitwiseAnd(31).eq(0).And(img.select("ST_B10").mask())
         lst_c = img.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("lst_c")
         valid_temp = lst_c.gt(-45.0).And(lst_c.lt(75.0))
         return lst_c.updateMask(clear.And(valid_temp))
 
-    l8 = ee.ImageCollection("LANDSAT/LC08/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
-    l9 = ee.ImageCollection("LANDSAT/LC09/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
+    l8 = (
+        ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .filter(ee.Filter.eq("PROCESSING_LEVEL", "L2SP"))
+        .map(prep_lst)
+    )
+    l9 = (
+        ee.ImageCollection("LANDSAT/LC09/C02/T1_L2")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .filter(ee.Filter.eq("PROCESSING_LEVEL", "L2SP"))
+        .map(prep_lst)
+    )
     return l8.merge(l9)
 
 
@@ -143,11 +166,19 @@ def _landsat_lst_range(aoi: ee.Geometry, start: str, end: str) -> tuple[ee.Image
 
 
 def _s5p_range(aoi: ee.Geometry, start: str, end: str, use_nrti: bool = False) -> ee.Image:
-    """Aggregate Sentinel-5P TROPOMI NO2 (OFFL qa>=0.75 + cloud<0.35), SO2, CO, and Aerosol Index."""
+    """Aggregate Sentinel-5P TROPOMI NO2 (HARP L2->L3 pre-filtered QA>=0.75 + cloud<0.30), SO2, CO, and AI."""
     tier = "NRTI" if use_nrti else "OFFL"
 
     def _mask_no2_cloud(img: ee.Image) -> ee.Image:
-        return img.updateMask(img.select("cloud_fraction").lt(0.35))
+        cloud_ok = img.select("cloud_fraction").lt(0.30)
+        qa_mask = ee.Image(
+            ee.Algorithms.If(
+                img.bandNames().contains("qa_value"),
+                img.select("qa_value").gte(0.75).And(cloud_ok),
+                cloud_ok,
+            )
+        )
+        return img.updateMask(qa_mask)
 
     no2 = (
         ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_NO2")
@@ -193,11 +224,13 @@ def _fused_landcover_and_hydrology(
     start: str,
     end: str,
     s2_img: ee.Image,
+    use_meta_canopy: bool = False,
 ) -> ee.Image:
     """
     Fuse Dynamic World V1 (10m) with ESA WorldCover v200, JRC Global Surface Water v1.4, and DEM
-    elevation to recover small urban green pockets, suppress shadow-as-water artifacts, mask coastal
-    oceans, and compute inland water optical proxies.
+    elevation. When use_meta_canopy=True (target year only, never 2020-2025 history), cross-validates
+    against Meta Global Canopy Height (.mosaic()) to recover urban tree pockets and suppress
+    building/canopy shadows misclassified as water.
     """
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
     dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(aoi).filterDate(start, end)
@@ -216,16 +249,30 @@ def _fused_landcover_and_hydrology(
     ocean_mask = dem.lte(1).And(wc.eq(80).Or(dw_lbl.eq(0))).And(jrc_occ.gte(90))
     ocean_pct = ocean_mask.multiply(100).rename("ocean_fraction_pct")
 
-    # Suppress shadow-as-water false positives: require optical MNDWI > 0 or JRC persistence >= 15%
+    meta_h = (
+        ee.ImageCollection("projects/meta-forest-monitoring-okw37/assets/CanopyHeight")
+        .mosaic()
+        .select("cover_code")
+        .unmask(0)
+        if use_meta_canopy
+        else ee.Image.constant(0)
+    )
+    meta_canopy_mask = meta_h.gte(2) if use_meta_canopy else ee.Image.constant(0)
+    meta_pct = meta_canopy_mask.And(ocean_mask.Not()).multiply(100).rename("meta_canopy_pct")
+
+    # Suppress shadow-as-water false positives: require optical MNDWI > 0 or JRC persistence >= 15%,
+    # and reject pixels where static Meta canopy indicates vertical tree/shadow obstruction without JRC persistence.
     water_raw = dw_lbl.eq(0).Or(wc.eq(80)).And(ocean_mask.Not())
-    inland_water_mask = water_raw.And(mndwi.gt(0.0).Or(jrc_occ.gte(15)))
+    shadow_block = meta_h.gte(3).And(jrc_occ.lt(25)) if use_meta_canopy else ee.Image.constant(0)
+    inland_water_mask = water_raw.And(mndwi.gt(0.0).Or(jrc_occ.gte(15))).And(shadow_block.Not())
     water_pct = inland_water_mask.multiply(100).rename("water_ratio_pct")
 
-    # Recover missed urban green pockets using WorldCover + Sentinel-2 NDVI/NDBI alongside Dynamic World trees
+    # Recover missed urban green pockets using WorldCover + S2 NDVI/NDBI (+ target-year Meta Canopy Height >= 2m)
     dw_tree = dw_lbl.eq(1)
     wc_green = wc.eq(10).Or(wc.eq(95))
     urban_pocket_green = (dw_lbl.eq(6).Or(dw_lbl.eq(7)).Or(wc.eq(30)).Or(wc.eq(50))).And(ndvi.gte(0.32)).And(ndbi.lt(0.05))
-    tree_mask = dw_tree.Or(wc_green).Or(urban_pocket_green).And(inland_water_mask.Not()).And(ocean_mask.Not())
+    meta_tree = meta_canopy_mask.And(ndvi.gte(0.20)).And(ndbi.lt(0.15)) if use_meta_canopy else ee.Image.constant(0)
+    tree_mask = dw_tree.Or(wc_green).Or(urban_pocket_green).Or(meta_tree).And(inland_water_mask.Not()).And(ocean_mask.Not())
     tree_pct = tree_mask.multiply(100).rename("tree_ratio_pct")
 
     built_mask = dw_lbl.eq(6).Or(wc.eq(50)).And(tree_mask.Not()).And(inland_water_mask.Not()).And(ocean_mask.Not())
@@ -239,6 +286,7 @@ def _fused_landcover_and_hydrology(
         water_pct,
         built_pct,
         ocean_pct,
+        meta_pct,
         jrc_occ,
         jrc_chg,
         inland_ndci,
@@ -254,11 +302,12 @@ def _combined_stack_range(
     max_cloud: int = 55,
     s5p_start: str | None = None,
     s5p_end: str | None = None,
+    use_meta_canopy: bool = False,
 ) -> ee.Image:
     s2_img, _ = _s2_composite_range(aoi, start, end, max_cloud=max_cloud)
     lst_img, _ = _landsat_lst_range(aoi, start, end)
     s5p_img = _s5p_range(aoi, s5p_start or start, s5p_end or end, use_nrti=use_nrti)
-    lc_img = _fused_landcover_and_hydrology(aoi, start, end, s2_img)
+    lc_img = _fused_landcover_and_hydrology(aoi, start, end, s2_img, use_meta_canopy=use_meta_canopy)
     return ee.Image.cat([s2_img, lst_img, s5p_img, lc_img])
 
 
@@ -303,6 +352,7 @@ def _props_to_metrics(props: dict[str, Any], rural_lst_c: float | None = None) -
         inland_water_turbidity=f_opt("inland_water_turbidity"),
         coastal_ocean_masked=ocean_pct >= 15.0,
         ocean_fraction_pct=ocean_pct,
+        meta_canopy_pct=f_opt("meta_canopy_pct"),
     )
 
 
@@ -356,6 +406,10 @@ def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMet
         inland_water_turbidity=avg_opt("inland_water_turbidity"),
         coastal_ocean_masked=ocean_pct >= 15.0,
         ocean_fraction_pct=ocean_pct,
+        meta_canopy_pct=avg_opt("meta_canopy_pct"),
+        era5_precip_mm=first.era5_precip_mm if first else None,
+        era5_evap_mm=first.era5_evap_mm if first else None,
+        era5_water_balance_mm=first.era5_water_balance_mm if first else None,
         biome_num=first.biome_num if first else 0,
         ecoregion_name=first.ecoregion_name if first else "",
         koppen_class=first.koppen_class if first else "",
@@ -386,14 +440,15 @@ def fetch_location_satellite_data(
     full_start, full_end = f"{target_year}-01-01", f"{target_year}-12-31"
     prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
 
-    # Server-side fallback to full-year if growing-season has 0 clear S2 scenes
+    # Server-side fallback to full-year if growing-season has 0 clear S2 scenes.
+    # Meta Canopy Height (.mosaic(), static 2018-2020 baseline) applies ONLY to target_year, never 2020-2025 history.
     _, gs_s2_col = _s2_composite_range(study_geom, gs_start, gs_end, max_cloud=65)
     _, ls_col = _landsat_lst_range(study_geom, gs_start, gs_end)
     stack = _combined_stack_range(
-        study_geom, gs_start, gs_end, use_nrti=False, max_cloud=65, s5p_start=full_start, s5p_end=full_end
+        study_geom, gs_start, gs_end, use_nrti=False, max_cloud=65, s5p_start=full_start, s5p_end=full_end, use_meta_canopy=True
     )
     fallback_stack = _combined_stack_range(
-        study_geom, full_start, full_end, use_nrti=False, max_cloud=75, s5p_start=full_start, s5p_end=full_end
+        study_geom, full_start, full_end, use_nrti=False, max_cloud=75, s5p_start=full_start, s5p_end=full_end, use_meta_canopy=True
     )
     eff_stack = ee.Image(ee.Algorithms.If(gs_s2_col.size().gt(0), stack, fallback_stack))
 
@@ -403,6 +458,58 @@ def fetch_location_satellite_data(
             return {"s2": int(res.get("s2") or 0), "ls": int(res.get("ls") or 0)}
         except Exception:  # noqa: BLE001
             return {"s2": 0, "ls": 0}
+
+    def _get_era5_hydrology() -> dict[str, Any]:
+        """Query ECMWF/ERA5_LAND/MONTHLY_AGGR (target year or latest complete year) for P - ET & monthly T/P."""
+        try:
+            era_col = (
+                ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR")
+                .filterBounds(study_geom)
+                .filterDate(full_start, full_end)
+                .select(["temperature_2m", "total_precipitation_sum", "total_evaporation_sum"])
+            )
+            if int(era_col.size().getInfo() or 0) == 0:
+                era_col = (
+                    ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR")
+                    .filterBounds(study_geom)
+                    .filterDate("2024-01-01", "2024-12-31")
+                    .select(["temperature_2m", "total_precipitation_sum", "total_evaporation_sum"])
+                )
+            feats = era_col.map(
+                lambda img: ee.Feature(
+                    None,
+                    img.reduceRegion(reducer=ee.Reducer.mean(), geometry=study_geom, scale=11132, bestEffort=True),
+                ).set("month", ee.Date(img.get("system:time_start")).get("month"))
+            ).getInfo() or {}
+            monthly_t: dict[int, float] = {}
+            monthly_p: dict[int, float] = {}
+            p_sum_m, e_sum_m = 0.0, 0.0
+            for ft in feats.get("features") or []:
+                pr = ft.get("properties") or {}
+                mo = int(pr.get("month") or 0)
+                if pr.get("temperature_2m") is not None:
+                    monthly_t[mo] = round(float(pr["temperature_2m"]) - 273.15, 2)
+                if pr.get("total_precipitation_sum") is not None:
+                    pv = float(pr["total_precipitation_sum"])
+                    p_sum_m += pv
+                    monthly_p[mo] = round(max(0.0, pv * 1000.0), 1)
+                if pr.get("total_evaporation_sum") is not None:
+                    e_sum_m += float(pr["total_evaporation_sum"])
+            if not monthly_p:
+                return {}
+            # Scale partial years proportionally if fewer than 12 months were retrieved
+            scale = 12.0 / max(1, len(monthly_p))
+            p_mm, et_mm, wb_mm = compute_era5_water_balance_mm(p_sum_m * scale, e_sum_m * scale)
+            return {
+                "era5_precip_mm": p_mm,
+                "era5_evap_mm": et_mm,
+                "era5_water_balance_mm": wb_mm,
+                "era5_monthly_temp_c": monthly_t,
+                "era5_monthly_precip_mm": monthly_p,
+                "era5_months": len(monthly_p),
+            }
+        except Exception:  # noqa: BLE001
+            return {}
 
     def _get_rural_lst() -> float | None:
         try:
@@ -455,8 +562,9 @@ def fetch_location_satellite_data(
         return yr, (yr_stats or {})
 
     # Execute all GEE requests simultaneously in a single thread pool
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=11) as pool:
         f_counts = pool.submit(_get_counts)
+        f_era5 = pool.submit(_get_era5_hydrology)
         f_rural = pool.submit(_get_rural_lst)
         f_eco = pool.submit(_get_ecoregion)
         f_tile = pool.submit(_get_tile_url)
@@ -464,6 +572,7 @@ def fetch_location_satellite_data(
         f_hist = {yr: pool.submit(_get_year_raw, yr) for yr in prior_years}
 
         counts = f_counts.result()
+        era5_hydro = f_era5.result()
         rural_lst_c = f_rural.result()
         biome_num, eco_name = f_eco.result()
         satellite_tile_url = f_tile.result()
@@ -482,6 +591,9 @@ def fetch_location_satellite_data(
         m_cell = _props_to_metrics(props, rural_lst_c=rural_lst_c)
         m_cell.biome_num = biome_num
         m_cell.ecoregion_name = eco_name
+        m_cell.era5_precip_mm = era5_hydro.get("era5_precip_mm")
+        m_cell.era5_evap_mm = era5_hydro.get("era5_evap_mm")
+        m_cell.era5_water_balance_mm = era5_hydro.get("era5_water_balance_mm")
         zone_metrics_by_idx[idx] = m_cell
 
     zone_metrics = [zone_metrics_by_idx[i] for i in range(len(grid_gdf))]
@@ -552,12 +664,19 @@ def fetch_location_satellite_data(
         "growing_season_label": eff_gs_label,
         "s2_clear_scenes": s2_clear_scenes,
         "landsat_clear_scenes": landsat_clear_scenes,
+        "landsat_thermal_filter": "LANDSAT/LC08+LC09/C02/T1_L2 (PROCESSING_LEVEL=L2SP, ST_B10 unmasked, QA_PIXEL clear)",
         "rural_lst_baseline_c": round(rural_lst_c, 2) if rural_lst_c is not None else None,
         "resolve_biome_num": biome_num,
         "resolve_ecoregion": eco_name,
+        "era5_precip_mm": era5_hydro.get("era5_precip_mm"),
+        "era5_evap_mm": era5_hydro.get("era5_evap_mm"),
+        "era5_water_balance_mm": era5_hydro.get("era5_water_balance_mm"),
+        "era5_monthly_temp_c": era5_hydro.get("era5_monthly_temp_c") or {},
+        "era5_monthly_precip_mm": era5_hydro.get("era5_monthly_precip_mm") or {},
         "s2_cloud_mask": "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (cs_cdf >= 0.60) + SCL/QA60",
-        "s5p_quality_filter": "COPERNICUS/S5P/OFFL (qa_value >= 0.75 + cloud_fraction < 0.35)",
-        "water_hydrology_source": "JRC/GSW1_4/GlobalSurfaceWater + DynamicWorld/WorldCover fusion",
+        "landcover_fusion": "Dynamic World V1 + ESA WorldCover v200 + target-year Meta CanopyHeight (.mosaic(), excluded from history)",
+        "s5p_quality_filter": "COPERNICUS/S5P/OFFL/L3_NO2 (HARP L2->L3 pre-filtered QA >= 0.75 + cloud_fraction < 0.30)",
+        "water_hydrology_source": "JRC/GSW1_4/GlobalSurfaceWater + ECMWF/ERA5_LAND/MONTHLY_AGGR (P - ET) + S2 NDCI/turbidity",
     }
     return grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance
 

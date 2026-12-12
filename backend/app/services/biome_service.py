@@ -69,6 +69,52 @@ _BIOME_PROFILES: dict[str, BiomeBaseline] = {
 }
 
 
+def classify_koppen_from_monthly(
+    lat: float,
+    monthly_temp_c: dict[int, float] | None = None,
+    monthly_precip_mm: dict[int, float] | None = None,
+) -> BiomeBaseline | None:
+    """
+    Deterministic Beck et al. (2018/2023) Koppen-Geiger climate classification from ERA5-Land
+    monthly temperature (C) and precipitation (mm) — avoids unverified third-party asset IDs.
+    """
+    if not monthly_temp_c or not monthly_precip_mm or len(monthly_temp_c) < 6 or len(monthly_precip_mm) < 6:
+        return None
+    t_vals = list(monthly_temp_c.values())
+    t_ann = sum(t_vals) / len(t_vals)
+    t_max = max(t_vals)
+    t_min = min(t_vals)
+    p_ann = sum(monthly_precip_mm.values()) * (12.0 / len(monthly_precip_mm))
+
+    # High-sun vs low-sun half-year precipitation for aridity threshold (Beck et al. 2018)
+    high_sun_months = {4, 5, 6, 7, 8, 9} if lat >= 0 else {10, 11, 12, 1, 2, 3}
+    p_high_sun = sum(p for m, p in monthly_precip_mm.items() if m in high_sun_months)
+    p_total_obs = max(1e-6, sum(monthly_precip_mm.values()))
+    high_sun_share = p_high_sun / p_total_obs
+    if high_sun_share >= 0.70:
+        p_thresh = 20.0 * t_ann + 280.0
+    elif high_sun_share >= 0.30:
+        p_thresh = 20.0 * t_ann + 140.0
+    else:
+        p_thresh = 20.0 * t_ann
+
+    # Polar / Alpine / Boreal cold regimes (E, Dfc, Cfc)
+    if t_max < 10.0 or t_ann < 6.0 or t_min < -3.0:
+        return _BIOME_PROFILES["ET"]
+    # Arid desert vs semi-arid steppe (BWh/BWk when P < 5 * P_thresh/10)
+    if p_ann < 0.55 * p_thresh:
+        return _BIOME_PROFILES["BWh"]
+    if p_ann < p_thresh:
+        return _BIOME_PROFILES["Aw"] if t_ann >= 18.0 else _BIOME_PROFILES["Cfb"]
+    # Tropical A climates (T_min >= 18 C)
+    if t_min >= 18.0:
+        p_dry = min(monthly_precip_mm.values())
+        if p_dry >= 60.0 or p_ann >= 1650.0:
+            return _BIOME_PROFILES["Af"]
+        return _BIOME_PROFILES["Aw"]
+    return _BIOME_PROFILES["Cfb"]
+
+
 def resolve_biome_baseline(
     *,
     lat: float,
@@ -76,15 +122,22 @@ def resolve_biome_baseline(
     annual_rain_mm: float | None = None,
     mean_air_temp_c: float | None = None,
     explicit_koppen: str = "",
+    monthly_temp_c: dict[int, float] | None = None,
+    monthly_precip_mm: dict[int, float] | None = None,
 ) -> BiomeBaseline:
     """
     Determine 1 km Köppen-Geiger + RESOLVE Ecoregion baseline for any coordinate on Earth.
-    Uses RESOLVE BIOME_NUM (1-14) and NASA/ERA5 climatology with latitude fallback.
+    Prefers Beck et al. deterministic rules from ERA5-Land monthly T/P when available, alongside
+    RESOLVE BIOME_NUM (1-14) and NASA/ERA5 climatology fallback.
     """
     if explicit_koppen:
         for key, prof in _BIOME_PROFILES.items():
             if explicit_koppen.startswith(key) or explicit_koppen == prof.koppen_class:
                 return prof
+
+    era5_koppen = classify_koppen_from_monthly(lat, monthly_temp_c, monthly_precip_mm)
+    if era5_koppen is not None:
+        return era5_koppen
 
     # Sub-arctic / Tundra / Boreal
     if biome_num in (6, 11) or abs(lat) >= 57.0 or (mean_air_temp_c is not None and mean_air_temp_c < 8.5):

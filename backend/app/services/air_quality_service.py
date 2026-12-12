@@ -180,6 +180,20 @@ def compute_eu_eaqi(
     return round(min(500.0, max(sub_indices)), 0)
 
 
+def eu_eaqi_category(eu_aqi: float) -> str:
+    if eu_aqi <= 20:
+        return "Good (EU EAQI)"
+    if eu_aqi <= 40:
+        return "Fair (EU EAQI)"
+    if eu_aqi <= 60:
+        return "Moderate (EU EAQI)"
+    if eu_aqi <= 80:
+        return "Poor (EU EAQI)"
+    if eu_aqi <= 100:
+        return "Very Poor (EU EAQI)"
+    return "Extremely Poor (EU EAQI)"
+
+
 def _epa_category(us_aqi: float) -> str:
     if us_aqi <= 50:
         return "Good (US EPA)"
@@ -200,6 +214,7 @@ class GroundAirQuality(BaseModel):
     pm2_5: float = 18.0
     pm10: float = 30.0
     european_aqi: float = 45.0
+    eu_eaqi_category: str = "Moderate (EU EAQI)"
     us_epa_aqi: float = 65.0
     india_cpcb_naqi: float = 40.0
     aqi_category: str = "Moderate (US EPA)"
@@ -235,6 +250,18 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _bbox_around_km(lat: float, lon: float, radius_km: float) -> str:
+    """Return minLon,minLat,maxLon,maxLat bbox around (lat, lon) to avoid OpenAQ v3 radius=25000m cap."""
+    d_lat = radius_km / 111.32
+    cos_lat = max(0.15, math.cos(math.radians(lat)))
+    d_lon = radius_km / (111.32 * cos_lat)
+    min_lon = max(-180.0, lon - d_lon)
+    max_lon = min(180.0, lon + d_lon)
+    min_lat = max(-90.0, lat - d_lat)
+    max_lat = min(90.0, lat + d_lat)
+    return f"{min_lon:.5f},{min_lat:.5f},{max_lon:.5f},{max_lat:.5f}"
+
+
 def _infer_cams_domain(lat: float, lon: float) -> tuple[str, float]:
     """Identify whether Open-Meteo routes coordinates to CAMS Europe (0.1 deg) or CAMS Global (0.4 deg)."""
     if 30.0 <= lat <= 72.0 and -25.0 <= lon <= 45.0:
@@ -245,15 +272,26 @@ def _infer_cams_domain(lat: float, lon: float) -> tuple[str, float]:
 def fuse_openaq_with_cams(
     cams_pm25: float,
     stations: list[dict],
+    cams_domain: str = "cams_global",
 ) -> tuple[float, str, float | None, float | None, str]:
     """
     Apply distance-weighted bias correction (STARQ-style) to CAMS prior using verified
-    ground stations meeting >= 75% temporal completeness.
-    Returns: (calibrated_pm25, nearest_station_name, nearest_dist_km, coverage_pct, confidence_tier)
+    ground stations meeting >= 75% temporal completeness within 50 km.
+    Confidence Tiers:
+      - High:   ground station <= 15 km with >= 75% annual daily coverage
+      - Medium: ground bias-corrected 15-50 km OR CAMS Europe (0.1 deg / 11 km)
+      - Low:    uncalibrated CAMS Global (0.4 deg / 45 km) only
     """
-    valid = [s for s in stations if float(s.get("coverage_pct") or 0.0) >= 75.0 and float(s.get("pm25_mean") or -1.0) >= 0.0]
+    default_tier = "Medium" if cams_domain == "cams_europe" else "Low"
+    valid = [
+        s
+        for s in stations
+        if float(s.get("coverage_pct") or 0.0) >= 75.0
+        and float(s.get("pm25_mean") or -1.0) >= 0.0
+        and float(s.get("distance_km") or 999.0) <= 50.0
+    ]
     if not valid:
-        return round(cams_pm25, 2), "", None, None, "Low"
+        return round(cams_pm25, 2), "", None, None, default_tier
 
     valid.sort(key=lambda s: float(s.get("distance_km") or 999.0))
     nearest = valid[0]
@@ -263,38 +301,59 @@ def fuse_openaq_with_cams(
 
     weights = [1.0 / (float(s["distance_km"]) + 1.0) for s in valid]
     station_idw = sum(w * float(s["pm25_mean"]) for w, s in zip(weights, valid)) / max(1e-9, sum(weights))
-    # Distance-decayed CAMS fusion: within 5 km almost full station weight; blends toward CAMS toward 35 km
-    alpha = max(0.35, min(0.92, math.exp(-nearest_dist / 25.0)))
+    # Distance-decayed CAMS fusion: <=15 km tracks station tightly; 15-50 km blends with CAMS prior
+    alpha = max(0.30, min(0.92, math.exp(-nearest_dist / 28.0)))
     calibrated = alpha * station_idw + (1.0 - alpha) * cams_pm25
     tier = "High" if nearest_dist <= 15.0 else "Medium"
     return round(calibrated, 2), nearest_name, nearest_dist, nearest_cov, tier
 
 
-async def _fetch_openaq_stations(lat: float, lon: float, start_iso: str, end_iso: str, expected_days: int) -> tuple[list[dict], str]:
-    """Query OpenAQ v3 nearby PM2.5 stations and verify >=75% daily temporal completeness."""
+async def _fetch_openaq_stations(
+    lat: float,
+    lon: float,
+    start_iso: str,
+    end_iso: str,
+    expected_days: int,
+    max_radius_km: float = 50.0,
+) -> tuple[list[dict], str]:
+    """
+    Query OpenAQ v3 PM2.5 stations using `radius` (<=25 km) or `bbox` (25-50 km, avoiding the 422
+    radius=25000m API limit) and check >=75% daily completeness via /sensors/{id}/days with /years fallback.
+    """
     if not settings.openaq_api_key.strip():
         return [], "OPENAQ_API_KEY not configured (using CAMS prior)"
     headers = {"X-API-Key": settings.openaq_api_key.strip(), "User-Agent": "PlanetIQ/2.0"}
+    target_year = int(start_iso[:4])
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
-            resp = await client.get(
-                OPENAQ_LOCATIONS_URL,
-                params={"coordinates": f"{lat:.5f},{lon:.5f}", "radius": 25000, "parameters_id": 2, "limit": 5},
-            )
+        async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
+            if max_radius_km <= 25.0:
+                loc_params = {
+                    "coordinates": f"{lat:.5f},{lon:.5f}",
+                    "radius": int(max_radius_km * 1000),
+                    "parameters_id": 2,
+                    "limit": 10,
+                }
+            else:
+                loc_params = {
+                    "bbox": _bbox_around_km(lat, lon, max_radius_km),
+                    "parameters_id": 2,
+                    "limit": 12,
+                }
+            resp = await client.get(OPENAQ_LOCATIONS_URL, params=loc_params)
             if resp.status_code == 401:
                 return [], "OpenAQ API key unauthorized (401)"
             if resp.status_code != 200:
                 return [], f"OpenAQ HTTP {resp.status_code}"
             locs = resp.json().get("results") or []
             stations: list[dict] = []
-            for loc in locs[:4]:
+            for loc in locs[:8]:
                 coords = loc.get("coordinates") or {}
                 slat = coords.get("latitude")
                 slon = coords.get("longitude")
                 if slat is None or slon is None:
                     continue
                 dist_km = _haversine_km(lat, lon, float(slat), float(slon))
-                if dist_km > 35.0:
+                if dist_km > max_radius_km:
                     continue
                 pm25_sensor = next(
                     (s for s in (loc.get("sensors") or []) if ((s.get("parameter") or {}).get("name") == "pm25")),
@@ -303,17 +362,36 @@ async def _fetch_openaq_stations(lat: float, lon: float, start_iso: str, end_iso
                 if not pm25_sensor:
                     continue
                 sid = pm25_sensor.get("id")
+                vals: list[float] = []
+                cov_pct = 0.0
                 d_resp = await client.get(
                     f"https://api.openaq.org/v3/sensors/{sid}/days",
                     params={"datetime_from": start_iso, "datetime_to": end_iso, "limit": 366},
                 )
-                if d_resp.status_code != 200:
-                    continue
-                days = d_resp.json().get("results") or []
-                vals = [float((d.get("summary") or {}).get("avg") or d.get("value")) for d in days if ((d.get("summary") or {}).get("avg") is not None or d.get("value") is not None)]
+                if d_resp.status_code == 200:
+                    days = d_resp.json().get("results") or []
+                    vals = [
+                        float((d.get("summary") or {}).get("avg") if (d.get("summary") or {}).get("avg") is not None else d.get("value"))
+                        for d in days
+                        if ((d.get("summary") or {}).get("avg") is not None or d.get("value") is not None)
+                    ]
+                    cov_pct = min(100.0, (len(vals) / max(1, expected_days)) * 100.0)
+                if not vals:
+                    y_resp = await client.get(f"https://api.openaq.org/v3/sensors/{sid}/years", params={"limit": 10})
+                    if y_resp.status_code == 200:
+                        for y_row in (y_resp.json().get("results") or []):
+                            p_from = str(((y_row.get("period") or {}).get("datetimeFrom") or {}).get("utc") or "")
+                            if p_from.startswith(str(target_year)):
+                                avg_y = (y_row.get("summary") or {}).get("avg") or y_row.get("value")
+                                cov_obj = y_row.get("coverage") or {}
+                                obs_cnt = float(cov_obj.get("observedCount") or 0.0)
+                                exp_cnt = float(cov_obj.get("expectedCount") or expected_days)
+                                cov_pct = min(100.0, float(cov_obj.get("percentComplete") or (obs_cnt / max(1.0, exp_cnt) * 100.0)))
+                                if avg_y is not None:
+                                    vals = [float(avg_y)]
+                                break
                 if not vals:
                     continue
-                cov_pct = min(100.0, (len(vals) / max(1, expected_days)) * 100.0)
                 stations.append({
                     "name": str(loc.get("name") or f"OpenAQ #{loc.get('id')}"),
                     "distance_km": dist_km,
@@ -321,12 +399,12 @@ async def _fetch_openaq_stations(lat: float, lon: float, start_iso: str, end_iso
                     "pm25_mean": sum(vals) / len(vals),
                 })
             if not stations:
-                return [], "No OpenAQ PM2.5 monitors within 35 km"
+                return [], f"No OpenAQ PM2.5 monitors within {max_radius_km:.0f} km"
             qualified = [s for s in stations if s["coverage_pct"] >= 75.0]
             if not qualified:
                 best = max(stations, key=lambda s: s["coverage_pct"])
                 return stations, f"Nearest OpenAQ '{best['name']}' has {best['coverage_pct']:.0f}% coverage (<75% required)"
-            return stations, f"Calibrated against {len(qualified)} OpenAQ monitor(s) >=75% coverage"
+            return stations, f"Calibrated against {len(qualified)} OpenAQ monitor(s) >=75% coverage (bbox <={max_radius_km:.0f} km)"
     except Exception as exc:  # noqa: BLE001
         return [], f"OpenAQ lookup unavailable ({exc.__class__.__name__})"
 
@@ -410,17 +488,17 @@ async def fetch_ground_air_quality(
         pm25 = cams_pm25
 
         stations, openaq_status = await _fetch_openaq_stations(
-            lat, lon, f"{start_dt.isoformat()}T00:00:00Z", f"{end_dt.isoformat()}T23:59:59Z", expected_days
+            lat, lon, f"{start_dt.isoformat()}T00:00:00Z", f"{end_dt.isoformat()}T23:59:59Z", expected_days, max_radius_km=50.0
         )
-        cal_pm25, st_name, st_dist, st_cov, tier = fuse_openaq_with_cams(cams_pm25, stations)
+        cal_pm25, st_name, st_dist, st_cov, tier = fuse_openaq_with_cams(cams_pm25, stations, cams_domain=cams_domain)
         if st_name:
             pm25 = cal_pm25
-            source_label = f"OpenAQ ({st_name}, {st_dist} km) + Copernicus CAMS ({cams_domain})"
+            source_label = f"OpenAQ ({st_name}, {st_dist} km, {st_cov}% days) + Copernicus CAMS ({cams_domain}) · CC BY 4.0"
         elif cams_domain == "cams_europe":
             tier = "Medium"
-            source_label = f"Open-Meteo Copernicus CAMS Europe (0.1° / 11 km) · CC BY 4.0"
+            source_label = "Open-Meteo Copernicus CAMS Europe (0.1° / 11 km) · CC BY 4.0"
         else:
-            source_label = f"Open-Meteo Copernicus CAMS Global (0.4° / 45 km) · CC BY 4.0"
+            source_label = "Open-Meteo Copernicus CAMS Global (0.4° / 45 km) · CC BY 4.0"
 
         avg_period = f"Full-year {arch_year} calendar mean ({start_dt.isoformat()} to {end_dt.isoformat()})"
         obs_time = end_dt.isoformat()
@@ -428,8 +506,7 @@ async def fetch_ground_air_quality(
         waqi = await _fetch_waqi_station(lat, lon)
         if waqi and not st_name:
             station_name = str((waqi.get("city") or {}).get("name") or "WAQI Ground Station")
-            source_label = f"WAQI Ground Snapshot ({station_name}) + Full-Year CAMS ({cams_domain})"
-            tier = "Medium"
+            source_label = f"CAMS ({cams_domain}) + WAQI snapshot ref ({station_name}) · CC BY 4.0"
 
         us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
         cpcb_naqi = compute_india_cpcb_naqi(pm25, pm10, no2, so2, co)
@@ -440,6 +517,7 @@ async def fetch_ground_air_quality(
             pm2_5=pm25,
             pm10=pm10,
             european_aqi=eu_aqi,
+            eu_eaqi_category=eu_eaqi_category(eu_aqi),
             us_epa_aqi=us_epa,
             india_cpcb_naqi=cpcb_naqi,
             aqi_category=_epa_category(us_epa),

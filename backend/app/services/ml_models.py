@@ -70,12 +70,14 @@ def compute_component_scores(
     lat: float = 20.0,
     annual_rain_mm: float | None = None,
     mean_air_temp_c: float | None = None,
+    monthly_temp_c: dict[int, float] | None = None,
+    monthly_precip_mm: dict[int, float] | None = None,
     include_surface_aq: bool = True,
 ) -> tuple[int, int, int]:
     """
     Derive Water, Tree/Vegetation, and Clean-Air scores (0-100) using biome baselines
-    (Koppen-Geiger + RESOLVE 2017) and hydrological quality/runoff stability rather than
-    fixed global NDVI cutoffs or raw surface water area.
+    (Koppen-Geiger + RESOLVE 2017) and hydrological quality/runoff stability + ERA5-Land (P - ET)
+    rather than fixed global NDVI cutoffs or raw surface water area.
     """
     baseline = resolve_biome_baseline(
         lat=lat,
@@ -83,13 +85,15 @@ def compute_component_scores(
         annual_rain_mm=annual_rain_mm,
         mean_air_temp_c=mean_air_temp_c,
         explicit_koppen=m.koppen_class,
+        monthly_temp_c=monthly_temp_c,
+        monthly_precip_mm=monthly_precip_mm,
     )
     if not m.koppen_class:
         m.koppen_class = baseline.koppen_class
     if not m.koppen_group:
         m.koppen_group = baseline.koppen_group
 
-    # 1. Hydrological Water Health Score (stop rewarding raw river/ocean area; evaluate runoff, stability, P-PET & water quality)
+    # 1. Hydrological Water Health Score (stop rewarding raw river/ocean area; evaluate runoff, stability, P-ET & water quality)
     impervious_score = max(14.0, 96.0 - m.built_ratio_pct * 0.72)
     jrc_stability = 74.0
     if m.jrc_water_change_pct < -2.0:
@@ -98,6 +102,9 @@ def compute_component_scores(
         jrc_stability = min(90.0, 74.0 + m.jrc_water_change_pct * 1.2)
 
     soil_score = (m.soil_wetness_index * 100.0) if m.soil_wetness_index is not None else (58.0 if not baseline.expected_arid else 42.0)
+    if m.era5_water_balance_mm is not None:
+        wb_norm = max(28.0, min(92.0, 60.0 + (m.era5_water_balance_mm / 1200.0) * 32.0))
+        soil_score = 0.50 * soil_score + 0.50 * wb_norm
     retention_bonus = min(14.0, m.tree_ratio_pct * 0.28)
     heat_evap_stress = max(0.0, m.lst_anomaly_c - 1.0) * 2.2
     raw_water = 0.42 * impervious_score + 0.30 * jrc_stability + 0.28 * soil_score + retention_bonus - heat_evap_stress
@@ -336,6 +343,8 @@ class EnvironmentalModelSuite:
         lat: float = 20.0,
         annual_rain_mm: float | None = None,
         mean_air_temp_c: float | None = None,
+        monthly_temp_c: dict[int, float] | None = None,
+        monthly_precip_mm: dict[int, float] | None = None,
         include_surface_aq: bool = True,
     ) -> tuple[ComponentScores, list[str]]:
         """Evaluate biome-normalized sub-scores, composite Health Score, and RED/YELLOW/GREEN class."""
@@ -345,6 +354,8 @@ class EnvironmentalModelSuite:
             lat=lat,
             annual_rain_mm=annual_rain_mm,
             mean_air_temp_c=mean_air_temp_c,
+            monthly_temp_c=monthly_temp_c,
+            monthly_precip_mm=monthly_precip_mm,
             include_surface_aq=include_surface_aq,
         )
         health_score = compute_overall_health_score(water_score, vegetation_score, pollution_score)
