@@ -370,9 +370,9 @@ def fetch_location_satellite_data(
     target_year: int = 2025,
 ) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str, dict[str, Any]]:
     """
-    Query GEE for sub-zone metrics using Cloud Score+ growing-season Sentinel-2, WorldCover+DynamicWorld
-    fusion, Landsat C2 LST + rural baseline buffer, Sentinel-5P OFFL NO2 (qa>=0.75), JRC GSW1_4, and
-    RESOLVE/ECOREGIONS/2017. Returns (grid_gdf, zone_metrics, history, tile_url, eo_provenance).
+    Query GEE concurrently for sub-zone metrics (Cloud Score+ growing-season Sentinel-2,
+    WorldCover+DynamicWorld fusion, Landsat C2 LST + rural baseline buffer, Sentinel-5P OFFL
+    NO2 qa>=0.75, JRC GSW1_4, RESOLVE 2017) and consistent multi-year history.
     """
     ok, msg = initialize_gee()
     if not ok:
@@ -384,48 +384,96 @@ def fetch_location_satellite_data(
 
     gs_start, gs_end, gs_label = _growing_season_range(target_year, lat)
     full_start, full_end = f"{target_year}-01-01", f"{target_year}-12-31"
+    prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
 
-    # Check growing-season S2 clear scenes; widen to full calendar year only if persistent cloud cover leaves 0 scenes
+    # Server-side fallback to full-year if growing-season has 0 clear S2 scenes
     _, gs_s2_col = _s2_composite_range(study_geom, gs_start, gs_end, max_cloud=65)
-    gs_s2_count = int(gs_s2_col.size().getInfo() or 0)
-    opt_start, opt_end = (gs_start, gs_end) if gs_s2_count > 0 else (full_start, full_end)
-    if gs_s2_count == 0:
-        gs_label = f"{gs_label} -> Full-year fallback"
-        _, full_s2_col = _s2_composite_range(study_geom, opt_start, opt_end, max_cloud=75)
-        s2_clear_scenes = int(full_s2_col.size().getInfo() or 0)
-    else:
-        s2_clear_scenes = gs_s2_count
-
-    _, l89_col = _landsat_lst_range(study_geom, opt_start, opt_end)
-    landsat_clear_scenes = int(l89_col.size().getInfo() or 0)
-
-    # Rural thermal reference buffer (3-12 km non-urban, non-water) for Urban Heat Island ΔLST anomaly
-    rural_lst_c: float | None = None
-    try:
-        wc_map = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
-        rural_ring = study_geom.buffer(12000).difference(study_geom.buffer(3000))
-        rural_img = _landsat_lst_range(rural_ring, opt_start, opt_end)[0].updateMask(wc_map.neq(50).And(wc_map.neq(80)))
-        rural_stat = rural_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=rural_ring, scale=120, maxPixels=1e6).getInfo()
-        if rural_stat and rural_stat.get("lst_c") is not None:
-            rural_lst_c = float(rural_stat["lst_c"])
-    except Exception:  # noqa: BLE001
-        rural_lst_c = None
-
-    # RESOLVE Ecoregions 2017 biome lookup
-    biome_num, eco_name = 0, "Global Terrestrial"
-    try:
-        eco_feat = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017").filterBounds(ee.Geometry.Point([lon, lat])).first()
-        eco_props = eco_feat.getInfo() or {}
-        props_e = eco_props.get("properties") or {}
-        biome_num = int(float(props_e.get("BIOME_NUM") or 0))
-        eco_name = str(props_e.get("ECO_NAME") or "Global Terrestrial")
-    except Exception:  # noqa: BLE001
-        biome_num, eco_name = 0, "Global Terrestrial"
-
+    _, ls_col = _landsat_lst_range(study_geom, gs_start, gs_end)
     stack = _combined_stack_range(
-        study_geom, opt_start, opt_end, use_nrti=False, max_cloud=65, s5p_start=full_start, s5p_end=full_end
+        study_geom, gs_start, gs_end, use_nrti=False, max_cloud=65, s5p_start=full_start, s5p_end=full_end
     )
-    reduced = stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=30).getInfo()
+    fallback_stack = _combined_stack_range(
+        study_geom, full_start, full_end, use_nrti=False, max_cloud=75, s5p_start=full_start, s5p_end=full_end
+    )
+    eff_stack = ee.Image(ee.Algorithms.If(gs_s2_col.size().gt(0), stack, fallback_stack))
+
+    def _get_counts() -> dict[str, int]:
+        try:
+            res = ee.Dictionary({"s2": gs_s2_col.size(), "ls": ls_col.size()}).getInfo() or {}
+            return {"s2": int(res.get("s2") or 0), "ls": int(res.get("ls") or 0)}
+        except Exception:  # noqa: BLE001
+            return {"s2": 0, "ls": 0}
+
+    def _get_rural_lst() -> float | None:
+        try:
+            wc_map = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
+            rural_ring = study_geom.buffer(12000).difference(study_geom.buffer(3000))
+            rural_img = _landsat_lst_range(rural_ring, gs_start, gs_end)[0].updateMask(wc_map.neq(50).And(wc_map.neq(80)))
+            rural_stat = rural_img.reduceRegion(
+                reducer=ee.Reducer.mean(), geometry=rural_ring, scale=180, maxPixels=1e6, bestEffort=True
+            ).getInfo()
+            if rural_stat and rural_stat.get("lst_c") is not None:
+                return float(rural_stat["lst_c"])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _get_ecoregion() -> tuple[int, str]:
+        try:
+            eco_feat = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017").filterBounds(ee.Geometry.Point([lon, lat])).first()
+            eco_props = eco_feat.getInfo() or {}
+            props_e = eco_props.get("properties") or {}
+            return int(float(props_e.get("BIOME_NUM") or 0)), str(props_e.get("ECO_NAME") or "Global Terrestrial")
+        except Exception:  # noqa: BLE001
+            return 0, "Global Terrestrial"
+
+    def _get_tile_url() -> str:
+        s2_rgb = (
+            ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+            .filterBounds(study_geom)
+            .filterDate(gs_start, gs_end)
+            .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 45))
+            .median()
+        )
+        try:
+            map_id = s2_rgb.getMapId({"bands": ["B4", "B3", "B2"], "min": 200, "max": 2800, "gamma": 1.3})
+            return str(map_id["tile_fetcher"].url_format)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _get_target_reduced() -> dict[str, Any]:
+        return eff_stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=30).getInfo() or {}
+
+    def _get_year_raw(yr: int) -> tuple[int, dict[str, Any]]:
+        y_opt_s, y_opt_e, _ = _growing_season_range(yr, lat)
+        y_full_s, y_full_e = f"{yr}-01-01", f"{yr}-12-31"
+        yr_stats = _combined_stack_range(
+            study_geom, y_opt_s, y_opt_e, use_nrti=False, max_cloud=70, s5p_start=y_full_s, s5p_end=y_full_e
+        ).reduceRegion(
+            reducer=ee.Reducer.mean(), geometry=study_geom, scale=50, maxPixels=1e6, bestEffort=True
+        ).getInfo()
+        return yr, (yr_stats or {})
+
+    # Execute all GEE requests simultaneously in a single thread pool
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        f_counts = pool.submit(_get_counts)
+        f_rural = pool.submit(_get_rural_lst)
+        f_eco = pool.submit(_get_ecoregion)
+        f_tile = pool.submit(_get_tile_url)
+        f_target = pool.submit(_get_target_reduced)
+        f_hist = {yr: pool.submit(_get_year_raw, yr) for yr in prior_years}
+
+        counts = f_counts.result()
+        rural_lst_c = f_rural.result()
+        biome_num, eco_name = f_eco.result()
+        satellite_tile_url = f_tile.result()
+        reduced = f_target.result()
+        raw_hist = {yr: fut.result()[1] for yr, fut in f_hist.items()}
+
+    s2_clear_scenes = counts["s2"]
+    landsat_clear_scenes = counts["ls"]
+    opt_window = f"{gs_start} to {gs_end}" if s2_clear_scenes > 0 else f"{full_start} to {full_end}"
+    eff_gs_label = gs_label if s2_clear_scenes > 0 else f"{gs_label} -> Full-year fallback"
 
     zone_metrics_by_idx: dict[int, SpectralMetrics] = {}
     for feat in reduced.get("features", []):
@@ -438,63 +486,40 @@ def fetch_location_satellite_data(
 
     zone_metrics = [zone_metrics_by_idx[i] for i in range(len(grid_gdf))]
 
-    # Generate live Sentinel-2 true-color RGB satellite tile URL for MapLibre
-    s2_rgb = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
-        .filterBounds(study_geom)
-        .filterDate(opt_start, opt_end)
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 35))
-        .median()
-    )
-    satellite_tile_url = ""
-    try:
-        map_id = s2_rgb.getMapId({"bands": ["B4", "B3", "B2"], "min": 200, "max": 2800, "gamma": 1.3})
-        satellite_tile_url = str(map_id["tile_fetcher"].url_format)
-    except Exception:  # noqa: BLE001
-        satellite_tile_url = ""
-
-    prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
-
-    def _fetch_year(yr: int) -> HistoricalPoint:
-        y_opt_s, y_opt_e, _ = _growing_season_range(yr, lat)
-        y_full_s, y_full_e = f"{yr}-01-01", f"{yr}-12-31"
-        yr_stats = _combined_stack_range(
-            study_geom, y_opt_s, y_opt_e, use_nrti=False, max_cloud=70, s5p_start=y_full_s, s5p_end=y_full_e
-        ).reduceRegion(reducer=ee.Reducer.mean(), geometry=study_geom, scale=40, maxPixels=1e7).getInfo()
-        m = _props_to_metrics(yr_stats or {}, rural_lst_c=rural_lst_c)
+    history: list[HistoricalPoint] = []
+    for yr in prior_years:
+        m = _props_to_metrics(raw_hist.get(yr) or {}, rural_lst_c=rural_lst_c)
         m.biome_num = biome_num
         m.ecoregion_name = eco_name
-        # Consistent historical satellite scoring track (no CAMS PM2.5 injection!)
-        scores, _ = model_suite.evaluate(m)
-        return HistoricalPoint(
-            year=yr,
-            ndvi=m.ndvi,
-            evi=m.evi,
-            ndwi=m.ndwi,
-            mndwi=m.mndwi,
-            lst_c=m.lst_c,
-            no2_umol_m2=m.no2_umol_m2,
-            so2_umol_m2=m.so2_umol_m2,
-            co_mmol_m2=m.co_mmol_m2,
-            aerosol_index=m.aerosol_index,
-            urban_fraction=m.urban_fraction,
-            tree_ratio_pct=m.tree_ratio_pct,
-            water_ratio_pct=m.water_ratio_pct,
-            built_ratio_pct=m.built_ratio_pct,
-            other_ratio_pct=m.other_ratio_pct,
-            water_score=scores.water_score,
-            vegetation_score=scores.vegetation_score,
-            pollution_score=scores.pollution_score,
-            health_score=scores.health_score,
-            is_covid_anomaly=(yr == 2020),
-            methodology_track="consistent_satellite_2020_2025",
+        scores, _ = model_suite.evaluate(m, lat=lat, include_surface_aq=False)
+        history.append(
+            HistoricalPoint(
+                year=yr,
+                ndvi=m.ndvi,
+                evi=m.evi,
+                ndwi=m.ndwi,
+                mndwi=m.mndwi,
+                lst_c=m.lst_c,
+                no2_umol_m2=m.no2_umol_m2,
+                so2_umol_m2=m.so2_umol_m2,
+                co_mmol_m2=m.co_mmol_m2,
+                aerosol_index=m.aerosol_index,
+                urban_fraction=m.urban_fraction,
+                tree_ratio_pct=m.tree_ratio_pct,
+                water_ratio_pct=m.water_ratio_pct,
+                built_ratio_pct=m.built_ratio_pct,
+                other_ratio_pct=m.other_ratio_pct,
+                water_score=scores.water_score,
+                vegetation_score=scores.vegetation_score,
+                pollution_score=scores.pollution_score,
+                health_score=scores.health_score,
+                is_covid_anomaly=(yr == 2020),
+                methodology_track="consistent_satellite_2020_2025",
+            )
         )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        history = list(pool.map(_fetch_year, prior_years))
-
     aoi_sat = compute_aoi_mean_metrics(zone_metrics)
-    sat_scores, _ = model_suite.evaluate(aoi_sat)
+    sat_scores, _ = model_suite.evaluate(aoi_sat, lat=lat, include_surface_aq=False)
     history.append(
         HistoricalPoint(
             year=target_year,
@@ -523,8 +548,8 @@ def fetch_location_satellite_data(
     history.sort(key=lambda pt: pt.year)
 
     eo_provenance = {
-        "growing_season_window": f"{opt_start} to {opt_end}",
-        "growing_season_label": gs_label,
+        "growing_season_window": opt_window,
+        "growing_season_label": eff_gs_label,
         "s2_clear_scenes": s2_clear_scenes,
         "landsat_clear_scenes": landsat_clear_scenes,
         "rural_lst_baseline_c": round(rural_lst_c, 2) if rural_lst_c is not None else None,

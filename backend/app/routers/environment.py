@@ -61,7 +61,6 @@ from app.services.ml_models import (
     reconcile_land_cover_ratios,
 )
 from app.services.osm_service import fetch_osm_context, reverse_geocode, search_locations
-from app.services.pdf_report_service import build_environmental_pdf
 from app.services.policy_research_service import research_policies_and_blogs
 from app.services.recommendations import detect_alerts, generate_recommendations
 
@@ -132,20 +131,23 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
                 return cached
 
     try:
-        grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance = await asyncio.to_thread(
-            fetch_location_satellite_data, req.lat, req.lon, req.radius_km, req.year
+        (
+            (grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance),
+            osm_ctx,
+            aq,
+            climate_archive,
+            power_clim,
+        ) = await asyncio.gather(
+            asyncio.to_thread(fetch_location_satellite_data, req.lat, req.lon, req.radius_km, req.year),
+            fetch_osm_context(req.lat, req.lon),
+            fetch_ground_air_quality(req.lat, req.lon, target_year=req.year),
+            fetch_historical_climate_archive(req.lat, req.lon, 2020, max(2025, req.year)),
+            fetch_nasa_power_climatology(req.lat, req.lon),
         )
     except GEEUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"Google Earth Engine query failed: {exc}") from exc
-
-    osm_ctx, aq, climate_archive, power_clim = await asyncio.gather(
-        fetch_osm_context(req.lat, req.lon),
-        fetch_ground_air_quality(req.lat, req.lon, target_year=req.year),
-        fetch_historical_climate_archive(req.lat, req.lon, 2020, max(2025, req.year)),
-        fetch_nasa_power_climatology(req.lat, req.lon),
-    )
     annual_rain_mm = float(power_clim.get("baseline_rain_mm") or 0.0) or None
     mean_air_temp_c = float(power_clim.get("baseline_temp_c") or 0.0) or None
     for pt in history:
@@ -513,6 +515,8 @@ async def export_report(
         )
     except Exception:  # noqa: BLE001
         policy_research = None
+
+    from app.services.pdf_report_service import build_environmental_pdf
 
     pdf_bytes = await asyncio.to_thread(
         build_environmental_pdf,
