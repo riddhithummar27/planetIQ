@@ -195,9 +195,11 @@ export interface AnalysisResponse {
   provenance?: Record<string, unknown>
 }
 
+export type ForecastScenario = 'baseline_drift' | 'high_stress' | 'sustainable_intervention' | 'no_action'
+
 export interface ForecastMetricDelta {
   horizon_years: number
-  scenario: 'no_action' | 'sustainable_intervention'
+  scenario: ForecastScenario
   projected_health_score: number
   projected_water_score: number
   projected_vegetation_score: number
@@ -210,12 +212,43 @@ export interface ForecastMetricDelta {
   water_change_pct: number
   pollution_change_pct: number
   lst_change_c: number
+  cmip6_tas_delta_c?: number | null
+  cmip6_pr_delta_pct?: number | null
   health_ci_low?: number | null
   health_ci_high?: number | null
+  health_ci80_low?: number | null
+  health_ci80_high?: number | null
   theil_sen_slope_yr?: number | null
   mann_kendall_p?: number | null
   trend_significance?: string
   model_used: string
+}
+
+export interface BacktestSummary {
+  history_span_years: number
+  folds_evaluated: number
+  mae_health_pts: number
+  rmse_health_pts: number
+  persistence_mae_pts: number
+  skill_vs_persistence: number
+  mae_ndvi?: number | null
+  mae_lst_c?: number | null
+  empirical_coverage_80: string
+  empirical_coverage_90: string
+  cmip6_model_count: number
+  reliability_badge: 'High' | 'Medium' | 'Low'
+  reliability_reason: string
+}
+
+export interface CMIP6HorizonDelta {
+  horizon_years: number
+  scenario: 'ssp245' | 'ssp585'
+  model_count: number
+  tas_delta_c: number
+  tasmax_delta_c: number
+  pr_delta_pct: number
+  tas_spread_c: number
+  pr_spread_pct: number
 }
 
 export interface TrendDiagnostic {
@@ -231,12 +264,18 @@ export interface ForecastTrajectoryPoint {
   year: number
   label: string
   kind: 'observed' | 'projected'
-  no_action_health: number
-  no_action_low: number
-  no_action_high: number
+  baseline_health: number
+  baseline_low: number
+  baseline_high: number
+  high_stress_health: number
+  high_stress_low: number
+  high_stress_high: number
   intervention_health: number
   intervention_low: number
   intervention_high: number
+  no_action_health?: number
+  no_action_low?: number
+  no_action_high?: number
 }
 
 export interface PolicyArticle {
@@ -273,6 +312,8 @@ export interface PredictionsResponse {
   forecasts: ForecastMetricDelta[]
   trajectory_series?: ForecastTrajectoryPoint[]
   trend_diagnostics?: TrendDiagnostic[]
+  backtest?: BacktestSummary | null
+  cmip6_forcing?: CMIP6HorizonDelta[]
   plantable_headroom_pct?: number
   policy_research?: PolicyResearchSummary | null
 }

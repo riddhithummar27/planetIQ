@@ -171,25 +171,23 @@ def test_scenario_projections_anchored_and_monotonic(urban_frac: float, ndvi: fl
         ),
     ]
     forecasts = model_suite.forecast(m, history, baseline)
-    assert len(forecasts) == 6
-    no_action = {f.horizon_years: f for f in forecasts if f.scenario == "no_action"}
+    assert len(forecasts) == 9
+    high_stress = {f.horizon_years: f for f in forecasts if f.scenario == "high_stress"}
+    base_drift = {f.horizon_years: f for f in forecasts if f.scenario == "baseline_drift"}
     interv = {f.horizon_years: f for f in forecasts if f.scenario == "sustainable_intervention"}
 
-    # Theil-Sen drift declines monotonically along 2021-2025 trend (excluding 2020 COVID anomaly) and exposes 90% CIs
-    assert no_action[2].projected_health_score <= baseline.health_score
-    assert no_action[5].projected_health_score <= no_action[2].projected_health_score
-    assert no_action[10].projected_health_score <= no_action[5].projected_health_score
+    # High-Stress & Baseline Drift decline along declining trend with widening conformal 90% CIs
+    assert high_stress[2].projected_health_score <= baseline.health_score
+    assert high_stress[5].projected_health_score <= high_stress[2].projected_health_score
+    assert high_stress[10].projected_health_score <= high_stress[5].projected_health_score
     for h in (2, 5, 10):
-        assert "Theil-Sen" in no_action[h].model_used
-        assert "Sensitivity" in interv[h].model_used
-        assert no_action[h].health_ci_low is not None and no_action[h].health_ci_high is not None
-        assert no_action[h].health_ci_low <= no_action[h].projected_health_score <= no_action[h].health_ci_high
+        assert "Damped" in base_drift[h].model_used or "CMIP6" in base_drift[h].model_used
+        assert "Additive Local Intervention" in interv[h].model_used
+        assert base_drift[h].health_ci_low is not None and base_drift[h].health_ci_high is not None
+        assert base_drift[h].health_ci_low <= base_drift[h].projected_health_score <= base_drift[h].health_ci_high
         assert abs(interv[h].pollution_change_pct) <= 5.0
-
-    # Strict monotonic non-decreasing improvement under sustainable_intervention
-    assert interv[2].projected_health_score >= baseline.health_score
-    assert interv[5].projected_health_score >= interv[2].projected_health_score
-    assert interv[10].projected_health_score >= interv[5].projected_health_score
+        # Strict additive ordering at every horizon (no scenario inversion)
+        assert high_stress[h].projected_health_score <= base_drift[h].projected_health_score <= interv[h].projected_health_score
 
 
 def test_dynamic_conditional_classification_reasons():
@@ -535,7 +533,7 @@ def test_powerful_forecast_bundle_ci_headroom_and_efforts():
         for yr in range(2020, 2027)
     ]
 
-    forecasts, traj, diags, headroom = model_suite.forecast_bundle(
+    forecasts, traj, diags, backtest, cmip6_deltas, headroom = model_suite.forecast_bundle(
         dense_city,
         history,
         baseline,
@@ -545,19 +543,244 @@ def test_powerful_forecast_bundle_ci_headroom_and_efforts():
         water_effort=1.5,
         air_effort=1.5,
     )
-    assert len(forecasts) == 6
+    assert len(forecasts) == 9
     assert len(diags) == 5
     # Observed 2021..2026 (6 non-COVID years) + 3 future horizons (2028, 2031, 2036)
     assert len(traj) == 9
     assert traj[0].year == 2021  # 2020 COVID anomaly excluded
     assert traj[-1].year == 2036
+    assert backtest.history_span_years >= 6
+    assert backtest.reliability_badge in ("High", "Medium", "Low")
+    assert cmip6_deltas == []
 
     for f in forecasts:
         assert f.health_ci_low is not None and f.health_ci_high is not None
-        assert f.health_ci_low <= f.projected_health_score <= f.health_ci_high
+        assert f.health_ci80_low is not None and f.health_ci80_high is not None
+        assert f.health_ci_low <= f.health_ci80_low <= f.projected_health_score <= f.health_ci80_high <= f.health_ci_high
         if f.scenario == "sustainable_intervention":
             # Must respect physical plantable headroom and airshed PM2.5 decoupling cap
             assert f.vegetation_change_pct <= min(16.0, headroom) + 1e-6
             assert f.pollution_change_pct >= -4.2 - 1e-6
-        else:
-            assert f.projected_health_score < baseline.health_score
+    for h in (2, 5, 10):
+        by_scen = {f.scenario: f for f in forecasts if f.horizon_years == h}
+        assert by_scen["high_stress"].projected_health_score <= by_scen["baseline_drift"].projected_health_score
+        assert by_scen["baseline_drift"].projected_health_score <= by_scen["sustainable_intervention"].projected_health_score
+
+
+def test_modis_and_cmip6_unit_conversions():
+    from app.services.gee_service import (
+        CMIP6_ENSEMBLE_MODELS,
+        convert_cmip6_pr_mm_yr,
+        scale_modis_lst_c,
+        scale_modis_ndvi,
+    )
+
+    assert len(CMIP6_ENSEMBLE_MODELS) >= 5
+    assert scale_modis_ndvi(4500.0) == pytest.approx(0.45, abs=1e-6)
+    assert scale_modis_lst_c(15000.0) == pytest.approx(26.85, abs=1e-4)
+    assert convert_cmip6_pr_mm_yr(2.5e-5) == pytest.approx(round(2.5e-5 * 86400.0 * 365.25, 1), abs=1e-3)
+
+
+def _sample_20y_backbone(ndvi_slope: float = -0.002, lst_slope: float = 0.04, start_year: int = 2006) -> list[dict]:
+    return [
+        {
+            "year": yr,
+            "modis_ndvi": round(0.32 + (yr - start_year) * ndvi_slope + (0.01 if yr % 2 == 0 else -0.01), 4),
+            "modis_lst_c": round(24.0 + (yr - start_year) * lst_slope + (0.4 if yr % 3 == 0 else -0.2), 2),
+            "era5_precip_mm": 850.0 + (yr % 4) * 35.0,
+            "era5_evap_mm": 540.0 + (yr - start_year) * 1.5,
+            "era5_water_balance_mm": 310.0 + (yr % 4) * 20.0,
+        }
+        for yr in range(start_year, start_year + 21)
+    ]
+
+
+def _sample_cmip6_forcing() -> list[dict]:
+    return [
+        {"horizon_years": 2, "scenario": "ssp245", "model_count": 6, "tas_delta_c": 0.45, "tasmax_delta_c": 0.52, "pr_delta_pct": -1.5, "tas_spread_c": 0.25, "pr_spread_pct": 3.0},
+        {"horizon_years": 2, "scenario": "ssp585", "model_count": 6, "tas_delta_c": 0.72, "tasmax_delta_c": 0.88, "pr_delta_pct": -3.2, "tas_spread_c": 0.35, "pr_spread_pct": 4.5},
+        {"horizon_years": 5, "scenario": "ssp245", "model_count": 6, "tas_delta_c": 0.78, "tasmax_delta_c": 0.90, "pr_delta_pct": -2.8, "tas_spread_c": 0.42, "pr_spread_pct": 5.0},
+        {"horizon_years": 5, "scenario": "ssp585", "model_count": 6, "tas_delta_c": 1.25, "tasmax_delta_c": 1.50, "pr_delta_pct": -6.1, "tas_spread_c": 0.58, "pr_spread_pct": 7.0},
+        {"horizon_years": 10, "scenario": "ssp245", "model_count": 6, "tas_delta_c": 1.15, "tasmax_delta_c": 1.35, "pr_delta_pct": -4.5, "tas_spread_c": 0.65, "pr_spread_pct": 8.0},
+        {"horizon_years": 10, "scenario": "ssp585", "model_count": 6, "tas_delta_c": 1.95, "tasmax_delta_c": 2.30, "pr_delta_pct": -9.8, "tas_spread_c": 0.92, "pr_spread_pct": 11.0},
+    ]
+
+
+def test_improving_city_monotonic_no_inversion_london_bridge():
+    from app.schemas import ComponentScores, HistoricalPoint
+
+    london = SpectralMetrics(
+        ndvi=0.34, evi=0.22, ndwi=-0.04, mndwi=-0.06, lst_c=23.2,
+        no2_umol_m2=48.0, so2_umol_m2=18.0, co_mmol_m2=21.0, aerosol_index=0.1,
+        urban_fraction=0.58, tree_ratio_pct=24.0, water_ratio_pct=12.0, built_ratio_pct=58.0, other_ratio_pct=6.0,
+        pm25=11.4, pm10=18.2, us_epa_aqi=55.0, india_cpcb_naqi=19.0, european_aqi=24.0, aqi=55.0,
+    )
+    baseline = ComponentScores(
+        health_score=68, stress_level="yellow", stress_label="Moderate environmental stress",
+        water_score=74, vegetation_score=64, pollution_score=66,
+    )
+    # Improving recent history (2021..2026) + improving 20y MODIS backbone
+    history = [
+        HistoricalPoint(
+            year=yr, ndvi=0.28 + (yr - 2020) * 0.01, evi=0.19, ndwi=-0.05, mndwi=-0.07,
+            lst_c=24.2 - (yr - 2020) * 0.12, no2_umol_m2=58.0 - (yr - 2020) * 1.6,
+            so2_umol_m2=20.0, co_mmol_m2=22.0, aerosol_index=0.12, urban_fraction=0.58,
+            tree_ratio_pct=20.5 + (yr - 2020) * 0.55, water_ratio_pct=12.0, built_ratio_pct=58.0, other_ratio_pct=9.5,
+            water_score=72, vegetation_score=58 + (yr - 2020), pollution_score=60 + (yr - 2020),
+            health_score=63 + (yr - 2020), is_covid_anomaly=(yr == 2020),
+        )
+        for yr in range(2020, 2027)
+    ]
+    forecasts, _, _, backtest, cmip6_deltas, _ = model_suite.forecast_bundle(
+        london,
+        history,
+        baseline,
+        climate_backbone_20y=_sample_20y_backbone(ndvi_slope=0.0025, lst_slope=-0.01),
+        cmip6_forcing=_sample_cmip6_forcing(),
+        policy_momentum_score=60.0,
+        domain_coverage={"Vegetation": 3, "Water": 2, "Air": 3, "Climate": 2},
+    )
+    assert len(cmip6_deltas) == 6
+    assert backtest.history_span_years == 21
+    assert backtest.cmip6_model_count == 6
+    for h in (2, 5, 10):
+        by_scen = {f.scenario: f for f in forecasts if f.horizon_years == h}
+        assert by_scen["high_stress"].projected_health_score <= by_scen["baseline_drift"].projected_health_score
+        assert by_scen["baseline_drift"].projected_health_score <= by_scen["sustainable_intervention"].projected_health_score
+
+
+def test_damped_extrapolation_resists_single_anomaly_spike():
+    from app.schemas import ComponentScores, HistoricalPoint
+    from app.services.ml_models import damped_horizon_factor
+
+    factor_10 = damped_horizon_factor(10, phi=0.86)
+    assert 4.5 <= factor_10 <= 5.5  # strictly sub-linear vs raw 10.0
+
+    normal_city = SpectralMetrics(
+        ndvi=0.29, evi=0.17, ndwi=-0.18, mndwi=-0.20, lst_c=31.0,
+        no2_umol_m2=52.0, so2_umol_m2=28.0, co_mmol_m2=24.0, aerosol_index=0.3,
+        urban_fraction=0.60, tree_ratio_pct=15.0, water_ratio_pct=5.0, built_ratio_pct=60.0, other_ratio_pct=20.0,
+        pm25=24.0, pm10=42.0, us_epa_aqi=76.0, india_cpcb_naqi=40.0, european_aqi=48.0, aqi=76.0,
+    )
+    baseline = ComponentScores(
+        health_score=58, stress_level="yellow", stress_label="Moderate environmental stress",
+        water_score=55, vegetation_score=57, pollution_score=62,
+    )
+    history = [
+        HistoricalPoint(
+            year=yr, ndvi=0.29 - (0.14 if yr == 2022 else 0.0), evi=0.17, ndwi=-0.18, mndwi=-0.20,
+            lst_c=31.0 + (11.5 if yr == 2022 else 0.0), no2_umol_m2=52.0,
+            so2_umol_m2=28.0, co_mmol_m2=24.0, aerosol_index=0.3, urban_fraction=0.60,
+            tree_ratio_pct=15.0, water_ratio_pct=5.0, built_ratio_pct=60.0, other_ratio_pct=20.0,
+            water_score=55, vegetation_score=57 - (18 if yr == 2022 else 0), pollution_score=62,
+            health_score=58 - (8 if yr == 2022 else 0), is_covid_anomaly=(yr == 2020),
+        )
+        for yr in range(2020, 2027)
+    ]
+    backbone = _sample_20y_backbone(ndvi_slope=-0.0005, lst_slope=0.02)
+    backbone[16]["modis_lst_c"] += 9.5  # Inject extreme 2022 single-year heatwave anomaly
+    forecasts, _, _, _, _, _ = model_suite.forecast_bundle(
+        normal_city, history, baseline,
+        climate_backbone_20y=backbone, cmip6_forcing=_sample_cmip6_forcing(),
+    )
+    b10 = next(f for f in forecasts if f.horizon_years == 10 and f.scenario == "baseline_drift")
+    # Runaway linear spike would add >5 C; damped 20y Theil-Sen stays bounded
+    assert abs(b10.lst_change_c) <= 4.5
+
+
+def test_rolling_hindcast_backtest_no_leakage_and_widening_ci():
+    from app.schemas import ComponentScores, HistoricalPoint
+    from app.services.ml_models import run_rolling_hindcast_backtest
+
+    years = list(range(2006, 2027))
+    health_series = [62.0 - 0.35 * i + (1.4 if i % 2 == 0 else -1.1) for i in range(len(years))]
+    backtest, r2, r5 = run_rolling_hindcast_backtest(years, health_series, phi=0.86, cmip6_model_count=6)
+    assert backtest.mae_health_pts > 0.0
+    assert backtest.rmse_health_pts >= backtest.mae_health_pts
+    assert backtest.folds_evaluated >= 10
+    assert "80%" in backtest.empirical_coverage_80
+    assert "90%" in backtest.empirical_coverage_90
+    assert r2 > 0.0 and r5 > 0.0
+
+    # End-to-end monotonically widening 90% CI across 2y -> 5y -> 10y
+    m = SpectralMetrics(
+        ndvi=0.22, evi=0.14, ndwi=-0.19, mndwi=-0.21, lst_c=33.0,
+        no2_umol_m2=60.0, so2_umol_m2=35.0, co_mmol_m2=26.0, aerosol_index=0.4,
+        urban_fraction=0.65, tree_ratio_pct=12.0, water_ratio_pct=4.0, built_ratio_pct=65.0, other_ratio_pct=19.0,
+        pm25=36.0, pm10=64.0, us_epa_aqi=102.0, india_cpcb_naqi=60.0, european_aqi=52.0, aqi=102.0,
+    )
+    b = ComponentScores(health_score=48, stress_level="yellow", stress_label="Moderate environmental stress", water_score=44, vegetation_score=49, pollution_score=51)
+    hist = [
+        HistoricalPoint(
+            year=yr, ndvi=0.25 - (yr - 2020) * 0.005, evi=0.14, ndwi=-0.19, mndwi=-0.21,
+            lst_c=32.0 + (yr - 2020) * 0.2, no2_umol_m2=58.0, so2_umol_m2=35.0, co_mmol_m2=26.0,
+            aerosol_index=0.4, urban_fraction=0.65, tree_ratio_pct=12.0, water_ratio_pct=4.0,
+            built_ratio_pct=65.0, other_ratio_pct=19.0, water_score=44, vegetation_score=49,
+            pollution_score=51, health_score=48, is_covid_anomaly=(yr == 2020),
+        )
+        for yr in range(2020, 2027)
+    ]
+    forecasts, _, _, _, _, _ = model_suite.forecast_bundle(
+        m, hist, b, climate_backbone_20y=_sample_20y_backbone(), cmip6_forcing=_sample_cmip6_forcing(),
+    )
+    widths = {}
+    for h in (2, 5, 10):
+        row = next(f for f in forecasts if f.horizon_years == h and f.scenario == "baseline_drift")
+        widths[h] = (row.health_ci_high or 0) - (row.health_ci_low or 0)
+    assert widths[10] >= widths[5] >= widths[2] > 0
+
+
+@pytest.mark.parametrize(
+    ("city", "lat", "lon", "ndvi", "tree_pct", "water_pct", "built_pct", "pm25"),
+    [
+        ("Surat", 21.2373, 72.9011, 0.203, 9.6, 21.3, 65.3, 37.0),
+        ("London Bridge", 51.5079, -0.0877, 0.310, 21.5, 13.0, 59.0, 11.4),
+        ("Phoenix", 33.4484, -112.0740, 0.135, 4.2, 0.4, 71.0, 14.5),
+        ("Reykjavik", 64.1466, -21.9426, 0.280, 14.0, 9.0, 42.0, 5.2),
+        ("Manaus", -3.1190, -60.0217, 0.580, 54.0, 18.0, 21.0, 9.8),
+    ],
+)
+def test_cross_biome_five_cities_3track_valid(city, lat, lon, ndvi, tree_pct, water_pct, built_pct, pm25):
+    from app.schemas import ComponentScores, HistoricalPoint
+
+    other_pct = round(max(0.0, 100.0 - tree_pct - water_pct - built_pct), 1)
+    metrics = SpectralMetrics(
+        ndvi=ndvi, evi=round(ndvi * 0.65, 3), ndwi=-0.12, mndwi=-0.14, lst_c=28.0 if abs(lat) < 40 else 14.0,
+        no2_umol_m2=45.0, so2_umol_m2=22.0, co_mmol_m2=23.0, aerosol_index=0.25,
+        urban_fraction=built_pct / 100.0, tree_ratio_pct=tree_pct, water_ratio_pct=water_pct,
+        built_ratio_pct=built_pct, other_ratio_pct=other_pct,
+        pm25=pm25, pm10=pm25 * 1.8, us_epa_aqi=float(calc_us_epa_pm25(pm25)),
+        india_cpcb_naqi=float(calc_india_cpcb_pm25(pm25)), european_aqi=float(calc_eu_eaqi_pm25(pm25)),
+        aqi=float(calc_us_epa_pm25(pm25)),
+    )
+    veg_sc = max(25, min(88, int(round(ndvi * 130))))
+    wat_sc = max(30, min(85, int(round(45 + water_pct))))
+    pol_sc = max(30, min(90, int(round(92 - pm25))))
+    overall = round((veg_sc + wat_sc + pol_sc) / 3.0)
+    stress = "green" if overall >= 70 else ("yellow" if overall >= 40 else "red")
+    scores = ComponentScores(
+        health_score=overall, stress_level=stress, stress_label=f"{city} test",
+        water_score=wat_sc, vegetation_score=veg_sc, pollution_score=pol_sc,
+    )
+    hist = [
+        HistoricalPoint(
+            year=yr, ndvi=ndvi, evi=metrics.evi, ndwi=-0.12, mndwi=-0.14,
+            lst_c=metrics.lst_c, no2_umol_m2=45.0, so2_umol_m2=22.0, co_mmol_m2=23.0,
+            aerosol_index=0.25, urban_fraction=metrics.urban_fraction, tree_ratio_pct=tree_pct,
+            water_ratio_pct=water_pct, built_ratio_pct=built_pct, other_ratio_pct=other_pct,
+            water_score=wat_sc, vegetation_score=veg_sc, pollution_score=pol_sc,
+            health_score=overall, is_covid_anomaly=(yr == 2020),
+        )
+        for yr in range(2020, 2027)
+    ]
+    forecasts, _, diags, backtest, cmip6_deltas, _ = model_suite.forecast_bundle(
+        metrics, hist, scores, climate_backbone_20y=_sample_20y_backbone(), cmip6_forcing=_sample_cmip6_forcing(),
+    )
+    assert len(forecasts) == 9
+    assert len(diags) == 5
+    assert len(cmip6_deltas) == 6
+    assert backtest.history_span_years == 21
+    for h in (2, 5, 10):
+        by_scen = {f.scenario: f for f in forecasts if f.horizon_years == h}
+        assert by_scen["high_stress"].projected_health_score <= by_scen["baseline_drift"].projected_health_score
+        assert by_scen["baseline_drift"].projected_health_score <= by_scen["sustainable_intervention"].projected_health_score

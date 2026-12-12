@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 from typing import Any
 import ee
@@ -120,6 +121,31 @@ def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int =
     col = _s2_collection(aoi, start, end, max_cloud=max_cloud)
     img = col.select(["ndvi", "evi", "ndwi", "mndwi", "ndbi", "ndci", "turbidity_raw"]).median()
     return img, col
+
+
+CMIP6_ENSEMBLE_MODELS = [
+    "ACCESS-CM2",
+    "GFDL-ESM4",
+    "EC-Earth3",
+    "MRI-ESM2-0",
+    "MPI-ESM1-2-HR",
+    "CMCC-ESM2",
+]
+
+
+def scale_modis_ndvi(raw: float) -> float:
+    """Convert raw MODIS MOD13Q1 NDVI integer value using USGS/NASA 0.0001 scale factor."""
+    return round(float(raw) * 0.0001, 4)
+
+
+def scale_modis_lst_c(raw: float) -> float:
+    """Convert raw MODIS MOD11A2 LST_Day_1km Kelvin integer value (0.02 scale) to Celsius."""
+    return round(float(raw) * 0.02 - 273.15, 2)
+
+
+def convert_cmip6_pr_mm_yr(pr_kg_m2_s: float) -> float:
+    """Convert CMIP6 precipitation flux (kg m-2 s-1) to annual precipitation (mm/year)."""
+    return round(max(0.0, float(pr_kg_m2_s) * 86400.0 * 365.25), 1)
 
 
 def compute_era5_water_balance_mm(total_precip_m: float, total_evap_m: float) -> tuple[float, float, float]:
@@ -511,6 +537,216 @@ def fetch_location_satellite_data(
         except Exception:  # noqa: BLE001
             return {}
 
+    def _get_20y_modis_backbone() -> dict[int, dict[str, float]]:
+        """Fetch 20-year MODIS MOD13Q1 (NDVI/EVI, 0.0001) & MOD11A2 (LST Day, 0.02 - 273.15) growing-season series."""
+        start_20y = target_year - 20
+        years_list = list(range(start_20y, target_year + 1))
+        m_start, m_end = (5, 9) if lat >= 52.0 else ((4, 10) if lat >= 15.0 else ((1, 12) if lat > -15.0 else (1, 4)))
+        mod_geom = study_geom.buffer(500)
+        mod13 = (
+            ee.ImageCollection("MODIS/061/MOD13Q1")
+            .filterBounds(mod_geom)
+            .filterDate(f"{start_20y}-01-01", full_end)
+            .map(lambda img: img.select(["NDVI", "EVI"]).updateMask(img.select("SummaryQA").lte(1)))
+        )
+        mod11 = (
+            ee.ImageCollection("MODIS/061/MOD11A2")
+            .filterBounds(mod_geom)
+            .filterDate(f"{start_20y}-01-01", full_end)
+            .map(lambda img: img.select(["LST_Day_1km"]).updateMask(img.select("QC_Day").bitwiseAnd(3).lte(1)))
+        )
+
+        def _yr_modis(yr_num: ee.Number) -> ee.Feature:
+            y = ee.Number(yr_num)
+            m13_y = mod13.filter(ee.Filter.calendarRange(y, y, "year")).filter(ee.Filter.calendarRange(m_start, m_end, "month"))
+            m11_y = mod11.filter(ee.Filter.calendarRange(y, y, "year")).filter(ee.Filter.calendarRange(m_start, m_end, "month"))
+            nd_img = ee.Image(
+                ee.Algorithms.If(
+                    m13_y.size().gt(0),
+                    m13_y.mean().multiply(0.0001),
+                    ee.Image.constant([0, 0]).rename(["NDVI", "EVI"]).updateMask(ee.Image.constant(0)),
+                )
+            )
+            ls_img = ee.Image(
+                ee.Algorithms.If(
+                    m11_y.size().gt(0),
+                    m11_y.mean().multiply(0.02).subtract(273.15),
+                    ee.Image.constant(0).rename(["LST_Day_1km"]).updateMask(ee.Image.constant(0)),
+                )
+            )
+            d13 = nd_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=mod_geom, scale=250, bestEffort=True)
+            d11 = ls_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=mod_geom, scale=1000, bestEffort=True)
+            return ee.Feature(None, d13.combine(d11)).set("year", y)
+
+        try:
+            feats = ee.FeatureCollection(ee.List(years_list).map(_yr_modis)).getInfo() or {}
+            out: dict[int, dict[str, float]] = {}
+            for ft in feats.get("features") or []:
+                pr = ft.get("properties") or {}
+                yr_i = int(pr.get("year") or 0)
+                if yr_i <= 0:
+                    continue
+                row: dict[str, float] = {}
+                if pr.get("NDVI") is not None:
+                    row["modis_ndvi"] = round(float(pr["NDVI"]), 4)
+                if pr.get("EVI") is not None:
+                    row["modis_evi"] = round(float(pr["EVI"]), 4)
+                if pr.get("LST_Day_1km") is not None:
+                    row["modis_lst_c"] = round(float(pr["LST_Day_1km"]), 2)
+                if row:
+                    out[yr_i] = row
+            return out
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _get_20y_era5_backbone() -> dict[int, dict[str, float]]:
+        """Fetch 20-year ECMWF/ERA5_LAND/MONTHLY_AGGR moisture balance (P - ET) & air temperature."""
+        start_20y = target_year - 20
+        years_list = list(range(start_20y, target_year + 1))
+        era_col = (
+            ee.ImageCollection("ECMWF/ERA5_LAND/MONTHLY_AGGR")
+            .filterBounds(study_geom)
+            .filterDate(f"{start_20y}-01-01", full_end)
+            .select(["temperature_2m", "total_precipitation_sum", "total_evaporation_sum"])
+        )
+
+        def _yr_era5(yr_num: ee.Number) -> ee.Feature:
+            y = ee.Number(yr_num)
+            sub = era_col.filter(ee.Filter.calendarRange(y, y, "year"))
+            cnt = sub.size()
+            t_img = ee.Image(
+                ee.Algorithms.If(
+                    cnt.gt(0),
+                    sub.select("temperature_2m").mean().subtract(273.15),
+                    ee.Image.constant(0).rename("temperature_2m").updateMask(ee.Image.constant(0)),
+                )
+            )
+            pe_img = ee.Image(
+                ee.Algorithms.If(
+                    cnt.gt(0),
+                    sub.select(["total_precipitation_sum", "total_evaporation_sum"]).sum(),
+                    ee.Image.constant([0, 0]).rename(["total_precipitation_sum", "total_evaporation_sum"]).updateMask(ee.Image.constant(0)),
+                )
+            )
+            stats = ee.Image.cat([t_img, pe_img]).reduceRegion(
+                reducer=ee.Reducer.mean(), geometry=study_geom, scale=11132, bestEffort=True
+            )
+            return ee.Feature(None, stats).set("year", y).set("months", cnt)
+
+        try:
+            feats = ee.FeatureCollection(ee.List(years_list).map(_yr_era5)).getInfo() or {}
+            out: dict[int, dict[str, float]] = {}
+            for ft in feats.get("features") or []:
+                pr = ft.get("properties") or {}
+                yr_i = int(pr.get("year") or 0)
+                mos = int(pr.get("months") or 0)
+                if yr_i <= 0 or mos <= 0:
+                    continue
+                if pr.get("total_precipitation_sum") is None or pr.get("total_evaporation_sum") is None:
+                    continue
+                scale = 12.0 / max(1, mos)
+                p_mm, et_mm, wb_mm = compute_era5_water_balance_mm(
+                    float(pr["total_precipitation_sum"]) * scale,
+                    float(pr["total_evaporation_sum"]) * scale,
+                )
+                row = {"era5_precip_mm": p_mm, "era5_evap_mm": et_mm, "era5_water_balance_mm": wb_mm}
+                if pr.get("temperature_2m") is not None:
+                    row["era5_temp_c"] = round(float(pr["temperature_2m"]), 2)
+                out[yr_i] = row
+            return out
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _get_cmip6_forcing() -> list[dict[str, Any]]:
+        """Query NASA/GDDP-CMIP6 (historical vs ssp245 & ssp585) across 6-model ensemble for +2y, +5y, +10y."""
+        cmip_geom = ee.Geometry.Point([lon, lat]).buffer(28000)
+        cmip = ee.ImageCollection("NASA/GDDP-CMIP6").filterBounds(cmip_geom).filter(
+            ee.Filter.inList("model", CMIP6_ENSEMBLE_MODELS)
+        )
+        req_specs: list[tuple[int, str, str, str]] = []
+        for h in (2, 5, 10):
+            c_yr = target_year + h
+            w_s = f"{max(2015, c_yr - 3)}-01-01"
+            w_e = f"{min(2100, c_yr + 3)}-12-31"
+            req_specs.append((h, "ssp245", w_s, w_e))
+            req_specs.append((h, "ssp585", w_s, w_e))
+
+        feat_list: list[ee.Feature] = []
+        for model_name in CMIP6_ENSEMBLE_MODELS:
+            m_col = cmip.filter(ee.Filter.eq("model", model_name))
+            hist_img = (
+                m_col.filter(ee.Filter.eq("scenario", "historical"))
+                .filterDate("1995-01-01", "2014-12-31")
+                .select(["tas", "tasmax", "pr"])
+                .mean()
+            )
+            hist_d = hist_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=cmip_geom, scale=27830, bestEffort=True)
+            feat_list.append(ee.Feature(None, hist_d).set("model", model_name).set("scenario", "historical").set("horizon", 0))
+            for h, scen, w_s, w_e in req_specs:
+                fut_img = (
+                    m_col.filter(ee.Filter.eq("scenario", scen))
+                    .filterDate(w_s, w_e)
+                    .select(["tas", "tasmax", "pr"])
+                    .mean()
+                )
+                fut_d = fut_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=cmip_geom, scale=27830, bestEffort=True)
+                feat_list.append(ee.Feature(None, fut_d).set("model", model_name).set("scenario", scen).set("horizon", h))
+
+        try:
+            feats = ee.FeatureCollection(feat_list).getInfo() or {}
+            hist_by_model: dict[str, dict[str, float]] = {}
+            fut_rows: dict[tuple[int, str], list[dict[str, float]]] = {}
+            for ft in feats.get("features") or []:
+                pr = ft.get("properties") or {}
+                mod = str(pr.get("model") or "")
+                scen = str(pr.get("scenario") or "")
+                h = int(pr.get("horizon") or 0)
+                if not mod or pr.get("tas") is None or pr.get("pr") is None:
+                    continue
+                rec = {
+                    "tas": float(pr["tas"]),
+                    "tasmax": float(pr.get("tasmax") if pr.get("tasmax") is not None else pr["tas"]),
+                    "pr": float(pr["pr"]),
+                }
+                if scen == "historical":
+                    hist_by_model[mod] = rec
+                else:
+                    fut_rows.setdefault((h, scen), []).append({"model": mod, **rec})
+
+            ensemble_out: list[dict[str, Any]] = []
+            for h in (2, 5, 10):
+                for scen in ("ssp245", "ssp585"):
+                    tas_d, tmax_d, pr_d = [], [], []
+                    for r in fut_rows.get((h, scen), []):
+                        hm = hist_by_model.get(str(r["model"]))
+                        if not hm:
+                            continue
+                        tas_d.append(r["tas"] - hm["tas"])
+                        tmax_d.append(r["tasmax"] - hm["tasmax"])
+                        h_pr_mm = max(1.0, convert_cmip6_pr_mm_yr(hm["pr"]))
+                        f_pr_mm = convert_cmip6_pr_mm_yr(r["pr"])
+                        pr_d.append(((f_pr_mm - h_pr_mm) / h_pr_mm) * 100.0)
+                    if tas_d:
+                        n_m = len(tas_d)
+                        m_tas = sum(tas_d) / n_m
+                        m_tmax = sum(tmax_d) / n_m
+                        m_pr = sum(pr_d) / n_m
+                        s_tas = math.sqrt(sum((x - m_tas) ** 2 for x in tas_d) / n_m) if n_m > 1 else 0.35
+                        s_pr = math.sqrt(sum((x - m_pr) ** 2 for x in pr_d) / n_m) if n_m > 1 else 4.0
+                        ensemble_out.append({
+                            "horizon_years": h,
+                            "scenario": scen,
+                            "model_count": n_m,
+                            "tas_delta_c": round(m_tas, 2),
+                            "tasmax_delta_c": round(m_tmax, 2),
+                            "pr_delta_pct": round(m_pr, 1),
+                            "tas_spread_c": round(s_tas, 2),
+                            "pr_spread_pct": round(s_pr, 1),
+                        })
+            return ensemble_out
+        except Exception:  # noqa: BLE001
+            return []
+
     def _get_rural_lst() -> float | None:
         try:
             wc_map = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
@@ -562,9 +798,12 @@ def fetch_location_satellite_data(
         return yr, (yr_stats or {})
 
     # Execute all GEE requests simultaneously in a single thread pool
-    with ThreadPoolExecutor(max_workers=11) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         f_counts = pool.submit(_get_counts)
         f_era5 = pool.submit(_get_era5_hydrology)
+        f_mod20 = pool.submit(_get_20y_modis_backbone)
+        f_era20 = pool.submit(_get_20y_era5_backbone)
+        f_cmip6 = pool.submit(_get_cmip6_forcing)
         f_rural = pool.submit(_get_rural_lst)
         f_eco = pool.submit(_get_ecoregion)
         f_tile = pool.submit(_get_tile_url)
@@ -573,11 +812,21 @@ def fetch_location_satellite_data(
 
         counts = f_counts.result()
         era5_hydro = f_era5.result()
+        mod20 = f_mod20.result()
+        era20 = f_era20.result()
+        cmip6_forcing = f_cmip6.result()
         rural_lst_c = f_rural.result()
         biome_num, eco_name = f_eco.result()
         satellite_tile_url = f_tile.result()
         reduced = f_target.result()
         raw_hist = {yr: fut.result()[1] for yr, fut in f_hist.items()}
+
+    climate_backbone_20y: list[dict[str, Any]] = []
+    for yr_i in range(target_year - 20, target_year + 1):
+        mr = mod20.get(yr_i) or {}
+        er = era20.get(yr_i) or {}
+        if mr or er:
+            climate_backbone_20y.append({"year": yr_i, **mr, **er})
 
     s2_clear_scenes = counts["s2"]
     landsat_clear_scenes = counts["ls"]
@@ -677,6 +926,9 @@ def fetch_location_satellite_data(
         "landcover_fusion": "Dynamic World V1 + ESA WorldCover v200 + target-year Meta CanopyHeight (.mosaic(), excluded from history)",
         "s5p_quality_filter": "COPERNICUS/S5P/OFFL/L3_NO2 (HARP L2->L3 pre-filtered QA >= 0.75 + cloud_fraction < 0.30)",
         "water_hydrology_source": "JRC/GSW1_4/GlobalSurfaceWater + ECMWF/ERA5_LAND/MONTHLY_AGGR (P - ET) + S2 NDCI/turbidity",
+        "climate_backbone_20y": climate_backbone_20y,
+        "cmip6_forcing": cmip6_forcing,
+        "cmip6_models": CMIP6_ENSEMBLE_MODELS,
     }
     return grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance
 

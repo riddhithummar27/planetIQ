@@ -292,7 +292,8 @@ def test_reconciled_composite_score_and_nonlinear_forecast():
     assert scores.health_score == expected_mean
 
     forecasts = model_suite.forecast(m, [], scores)
-    assert all("Theil-Sen" in f.model_used or "Sensitivity" in f.model_used for f in forecasts)
+    assert len(forecasts) == 9
+    assert all("CMIP6" in f.model_used or "Damped" in f.model_used or "Additive" in f.model_used for f in forecasts)
     si_10 = next(f for f in forecasts if f.horizon_years == 10 and f.scenario == "sustainable_intervention")
     # Local canopy sensitivity decouples local planting from regional airshed PM2.5 (< 5%)
     assert abs(si_10.pollution_change_pct) <= 5.0

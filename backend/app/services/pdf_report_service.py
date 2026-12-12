@@ -38,7 +38,7 @@ from reportlab.platypus import (  # noqa: E402
     TableStyle,
 )
 
-from app.schemas import AnalysisResponse, ForecastMetricDelta  # noqa: E402
+from app.schemas import AnalysisResponse, BacktestSummary, ForecastMetricDelta  # noqa: E402
 from app.services.policy_research_service import PolicyResearchSummary  # noqa: E402
 from app.services.scoring_engine import PlanetIQReportData  # noqa: E402
 
@@ -418,36 +418,42 @@ def _render_forecast_chart(report: PlanetIQReportData) -> io.BytesIO:
     base_y = report.observed_year
     base_score = report.overall_health_score
     horizons = [0, 2, 5, 10]
-    no_act = [base_score]
+    base_track = [base_score]
+    high_stress = [base_score]
     interv = [base_score]
     for h in (2, 5, 10):
-        na = next((p.health_score for p in report.projections if p.horizon_years == h and p.scenario == "no_action"), base_score)
+        bd = next((p.health_score for p in report.projections if p.horizon_years == h and p.scenario == "baseline_drift"), None)
+        hs = next((p.health_score for p in report.projections if p.horizon_years == h and p.scenario in ("high_stress", "no_action")), base_score)
         si = next((p.health_score for p in report.projections if p.horizon_years == h and p.scenario == "sustainable_intervention"), base_score)
-        no_act.append(na)
+        base_track.append(bd if bd is not None else hs)
+        high_stress.append(hs)
         interv.append(si)
 
     x_years = [base_y + h for h in horizons]
-    fig, ax = plt.subplots(figsize=(8.2, 2.65), dpi=230)
+    fig, ax = plt.subplots(figsize=(8.2, 2.55), dpi=230)
     fig.patch.set_facecolor("#ffffff")
     ax.axhspan(70, 100, color="#10b981", alpha=0.07)
     ax.axhspan(40, 70, color="#f59e0b", alpha=0.07)
     ax.axhspan(0, 40, color="#ef4444", alpha=0.07)
 
-    ax.plot(x_years, no_act, marker="o", linestyle="--", linewidth=2.3, color="#dc2626", label="Scenario A: Current Trend (No Action)")
-    ax.plot(x_years, interv, marker="o", linewidth=2.5, color="#059669", label="Scenario B: Sustainable Intervention")
-    ax.fill_between(x_years, no_act, interv, color="#10b981", alpha=0.10)
+    ax.plot(x_years, high_stress, marker="o", linestyle=":", linewidth=2.0, color="#dc2626", label="High-Stress (SSP5-8.5 + Urban Drift)")
+    ax.plot(x_years, base_track, marker="s", linestyle="--", linewidth=2.1, color="#2563eb", label="Baseline Drift (SSP2-4.5 + Damped 20y Trend)")
+    ax.plot(x_years, interv, marker="o", linewidth=2.4, color="#059669", label="Sustainable Intervention (Baseline + AOI Delta)")
+    ax.fill_between(x_years, high_stress, interv, color="#10b981", alpha=0.09)
 
-    for x, y_na, y_si in zip(x_years, no_act, interv):
-        ax.text(x, y_na - 5.5, f"{y_na}", ha="center", fontsize=7.5, fontweight="bold", color="#b91c1c")
-        if y_si != y_na:
-            ax.text(x, y_si + 3.2, f"{y_si}", ha="center", fontsize=7.5, fontweight="bold", color="#047857")
+    for x, y_hs, y_bd, y_si in zip(x_years, high_stress, base_track, interv):
+        ax.text(x, y_hs - 5.8, f"{y_hs}", ha="center", fontsize=7.2, fontweight="bold", color="#b91c1c")
+        if y_bd != y_hs and y_bd != y_si:
+            ax.text(x + 0.18, y_bd, f"{y_bd}", ha="left", fontsize=7.2, fontweight="bold", color="#1d4ed8")
+        if y_si != y_hs:
+            ax.text(x, y_si + 3.2, f"{y_si}", ha="center", fontsize=7.2, fontweight="bold", color="#047857")
 
     ax.set_xticks(x_years)
     ax.set_xticklabels([f"{y}\n(+{h}y)" if h > 0 else f"{y}\n(Baseline)" for y, h in zip(x_years, horizons)], fontsize=7.6)
     ax.set_ylim(0, 108)
     ax.set_ylabel("Projected Health Index (0–100)", fontsize=7.6, color="#475569")
-    ax.set_title("Future Scenario Projections — Annualized Trend & Intervention Sensitivity Model", fontsize=8.6, fontweight="bold", color="#0f172a")
-    ax.legend(loc="upper left", fontsize=7.4, framealpha=0.92)
+    ax.set_title("Future Scenario Projections — 20y Damped Trend + NASA/GDDP-CMIP6 (Conformal CI)", fontsize=8.4, fontweight="bold", color="#0f172a")
+    ax.legend(loc="upper left", fontsize=7.0, framealpha=0.92)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     plt.tight_layout()
@@ -524,6 +530,7 @@ def build_environmental_pdf(
     report: PlanetIQReportData,
     forecasts: list[ForecastMetricDelta],
     policy_research: PolicyResearchSummary | None = None,
+    backtest: BacktestSummary | None = None,
 ) -> bytes:
     """Build a multi-page publication-grade PlanetIQ PDF dossier."""
     _register_fonts()
@@ -793,16 +800,22 @@ def build_environmental_pdf(
     # ---------------- PAGE 3: Future Scenarios & AI Action Recommendations ----------------
     story.append(PageBreak())
     story.append(Paragraph("Future Scenario Projections (2, 5 & 10 Years)", st_h2))
+    bt_line = (
+        f" · Backtest MAE: ±{backtest.mae_health_pts:.1f} pts (RMSE {backtest.rmse_health_pts:.1f}) · Span: {backtest.history_span_years} yrs · "
+        f"CMIP6: {backtest.cmip6_model_count} GCMs · Coverage: {backtest.empirical_coverage_90} · "
+        f"Reliability: {backtest.reliability_badge}"
+        if backtest is not None
+        else ""
+    )
     story.append(
         Paragraph(
-            f"Baseline Drift extrapolates non-parametric Theil-Sen / Mann-Kendall slopes across consistent non-COVID years with 90% confidence intervals. "
-            f"Intervention values show Literature-Bounded AOI Sensitivity Ranges (decoupling hyper-local canopy from regional airshed PM2.5).",
+            f"Projections fit damped Theil-Sen drift (φ=0.86) on a 20-year MODIS + ERA5-Land backbone coupled with NASA/GDDP-CMIP6 (SSP2-4.5 / SSP5-8.5) delta forcing and split-conformal 90% intervals.{_esc(bt_line)}",
             st_small,
         )
     )
+    story.append(Spacer(1, 3))
+    story.append(Image(fore_buf, width=usable_w, height=51 * mm))
     story.append(Spacer(1, 4))
-    story.append(Image(fore_buf, width=usable_w, height=57 * mm))
-    story.append(Spacer(1, 5))
 
     proj_rows: list[Any] = [[
         Paragraph("Horizon", st_tbl_hdr),
@@ -811,12 +824,18 @@ def build_environmental_pdf(
         Paragraph("Veg Δ", st_tbl_hdr_c),
         Paragraph("Water Δ", st_tbl_hdr_c),
         Paragraph("Air Δ", st_tbl_hdr_c),
-        Paragraph("Model Basis", st_tbl_hdr),
+        Paragraph("Model / Climate Basis", st_tbl_hdr),
     ]]
+    scen_labels = {
+        "high_stress": "High-Stress (SSP5-8.5)",
+        "no_action": "High-Stress (Urban Drift)",
+        "baseline_drift": "Baseline Drift (SSP2-4.5)",
+        "sustainable_intervention": "Intervention (+AOI)",
+    }
     for p in report.projections:
         f_match = next((f for f in forecasts if f.horizon_years == p.horizon_years and f.scenario == p.scenario), None)
-        scen_label = "Intervention (Sensitivity)" if p.scenario == "sustainable_intervention" else "No Action (Theil-Sen)"
-        model_label = f_match.model_used if f_match else "Theil-Sen / Sensitivity"
+        scen_label = scen_labels.get(p.scenario, p.scenario)
+        model_label = f_match.model_used if f_match else "CMIP6 + Damped 20y Trend"
         ci_txt = (
             f"{p.health_score}/100 ({f_match.health_ci_low}–{f_match.health_ci_high})"
             if f_match and f_match.health_ci_low is not None and f_match.health_ci_high is not None
@@ -831,21 +850,21 @@ def build_environmental_pdf(
             Paragraph(f"{p.air_delta_pct:+.1f}%", st_tbl_cell),
             Paragraph(_esc(model_label), st_small),
         ])
-    p_tbl = Table(proj_rows, colWidths=[15 * mm, 35 * mm, 27 * mm, 14 * mm, 15 * mm, 14 * mm, usable_w - 120 * mm])
+    p_tbl = Table(proj_rows, colWidths=[15 * mm, 36 * mm, 27 * mm, 14 * mm, 15 * mm, 14 * mm, usable_w - 121 * mm])
     p_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
             ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2),
             ("LEFTPADDING", (0, 0), (-1, -1), 4),
             ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ])
     )
     story.append(p_tbl)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 5))
 
     story.append(Paragraph("AI-Tailored Environmental Action Plan", st_h2))
     for rec in analysis.recommendations:

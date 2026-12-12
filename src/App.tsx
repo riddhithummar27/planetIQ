@@ -28,6 +28,7 @@ import type {
   AlertItem,
   AnalysisResponse,
   CompareResponse,
+  ForecastScenario,
   GeoJSONFeatureCollection,
   HealthResponse,
   LiveDetectionResponse,
@@ -234,7 +235,7 @@ function App() {
   const [searching, setSearching] = useState(false)
 
   const [horizon, setHorizon] = useState<2 | 5 | 10>(5)
-  const [scenario, setScenario] = useState<'no_action' | 'sustainable_intervention'>('no_action')
+  const [scenario, setScenario] = useState<ForecastScenario>('baseline_drift')
   const [treeEffort, setTreeEffort] = useState(1.0)
   const [waterEffort, setWaterEffort] = useState(1.0)
   const [airEffort, setAirEffort] = useState(1.0)
@@ -772,7 +773,10 @@ function App() {
   )
 
   const activeForecast = useMemo(
-    () => predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === scenario) ?? null,
+    () =>
+      predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === scenario) ??
+      predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'baseline_drift') ??
+      null,
     [predictions, horizon, scenario],
   )
 
@@ -784,7 +788,7 @@ function App() {
     'Vegetation intelligence': 'Sentinel-2 NDVI/EVI canopy health paired with Landsat Land Surface Temperature.',
     'Air intelligence': 'Sentinel-5P TROPOMI atmospheric NO2, SO2, CO, and aerosol indicators.',
     'Historical analysis': 'Compare multi-year satellite observations for tree loss, water change, and urban growth.',
-    'Future predictions': 'Theil-Sen / Mann-Kendall trend slopes (90% CI) & Literature-Bounded Sensitivity Ranges over 2, 5, and 10 years.',
+    'Future predictions': '20-year MODIS/ERA5 damped trend + IPCC CMIP6 (SSP2-4.5 / SSP5-8.5) forcing, conformal 80%/90% intervals, and rolling hindcast validation.',
     'AI recommendations': 'Targeted native planting, water conservation, and pollution-control actions.',
     Alerts: 'Detected vegetation decline, water shrinkage, and elevated atmospheric indicators.',
     'Priority rankings': 'Global and regional areas stored in PostgreSQL + PostGIS ranked by environmental stress.',
@@ -1903,20 +1907,55 @@ function App() {
                           </div>
                         </div>
                         <div>
-                          <span className="panel-kicker">SCENARIO FOCUS</span>
+                          <span className="panel-kicker">SCENARIO TRACK</span>
                           <div className="filter-tabs horizon-tabs">
-                            <button className={scenario === 'no_action' ? 'active' : ''} onClick={() => setScenario('no_action')}>No environmental action</button>
-                            <button className={scenario === 'sustainable_intervention' ? 'active' : ''} onClick={() => setScenario('sustainable_intervention')}>Sustainable intervention</button>
+                            <button className={scenario === 'baseline_drift' ? 'active' : ''} onClick={() => setScenario('baseline_drift')}>Baseline Drift (SSP2-4.5)</button>
+                            <button className={scenario === 'high_stress' ? 'active' : ''} onClick={() => setScenario('high_stress')}>High-Stress (SSP5-8.5)</button>
+                            <button className={scenario === 'sustainable_intervention' ? 'active' : ''} onClick={() => setScenario('sustainable_intervention')}>Sustainable Intervention (+AOI)</button>
                           </div>
                         </div>
                       </div>
 
+                      {predictions?.backtest && (
+                        <div className="forecast-reliability-strip">
+                          <div className="forecast-rel-card">
+                            <span>FORECAST RELIABILITY</span>
+                            <div className={`rel-badge rel-${predictions.backtest.reliability_badge.toLowerCase()}`}>
+                              {predictions.backtest.reliability_badge.toUpperCase()} CONFIDENCE
+                            </div>
+                            <small>{predictions.backtest.folds_evaluated} leakage-free hindcast folds</small>
+                          </div>
+                          <div className="forecast-rel-card">
+                            <span>ROLLING BACKTEST MAE</span>
+                            <b>±{predictions.backtest.mae_health_pts.toFixed(1)} pts</b>
+                            <small>RMSE {predictions.backtest.rmse_health_pts.toFixed(1)} · Skill {(predictions.backtest.skill_vs_persistence * 100 >= 0 ? '+' : '')}{(predictions.backtest.skill_vs_persistence * 100).toFixed(0)}% vs persistence</small>
+                          </div>
+                          <div className="forecast-rel-card">
+                            <span>HISTORICAL BACKBONE</span>
+                            <b>{predictions.backtest.history_span_years} yrs</b>
+                            <small>MODIS 250m/1km + ERA5-Land</small>
+                          </div>
+                          <div className="forecast-rel-card">
+                            <span>IPCC CMIP6 ENSEMBLE</span>
+                            <b>{predictions.backtest.cmip6_model_count} GCMs</b>
+                            <small>NASA GDDP-CMIP6 (SSP2-4.5 &amp; SSP5-8.5)</small>
+                          </div>
+                          <div className="forecast-rel-card">
+                            <span>CONFORMAL COVERAGE</span>
+                            <b>{predictions.backtest.empirical_coverage_90}</b>
+                            <small>80% interval: {predictions.backtest.empirical_coverage_80}</small>
+                          </div>
+                        </div>
+                      )}
+
                       {activeForecast && (
                         <>
                           {(() => {
-                            const bau = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'no_action')
-                            const intv = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'sustainable_intervention')
-                            const avoidedLoss = bau && intv ? intv.projected_health_score - bau.projected_health_score : 0
+                            const baseRow = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'baseline_drift')
+                            const highRow = predictions?.forecasts.find((f) => f.horizon_years === horizon && (f.scenario === 'high_stress' || f.scenario === 'no_action'))
+                            const intvRow = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'sustainable_intervention')
+                            const intvDeltaVsBase = baseRow && intvRow ? intvRow.projected_health_score - baseRow.projected_health_score : 0
+                            const stressAvoided = intvRow && highRow ? intvRow.projected_health_score - highRow.projected_health_score : intvDeltaVsBase
                             return (
                               <>
                                 <div className="forecast-cards">
@@ -1927,7 +1966,7 @@ function App() {
                                       {activeForecast.projected_health_score}/100
                                     </b>
                                     <i>
-                                      90% CI {activeForecast.health_ci_low ?? activeForecast.projected_health_score}–{activeForecast.health_ci_high ?? activeForecast.projected_health_score} · {(activeForecast.projected_stress_level ?? activeScores.stress_level).toUpperCase()}
+                                      80% CI {activeForecast.health_ci80_low ?? activeForecast.projected_health_score}–{activeForecast.health_ci80_high ?? activeForecast.projected_health_score} · 90% CI {activeForecast.health_ci_low ?? activeForecast.projected_health_score}–{activeForecast.health_ci_high ?? activeForecast.projected_health_score} · {(activeForecast.projected_stress_level ?? activeScores.stress_level).toUpperCase()}
                                     </i>
                                   </div>
                                   <div className="forecast-card">
@@ -1939,17 +1978,17 @@ function App() {
                                     <i>
                                       {activeForecast.projected_tree_pct != null ? `Tree ${activeForecast.projected_tree_pct.toFixed(1)}% · ` : ''}
                                       {activeForecast.projected_ndvi != null ? `NDVI ${activeForecast.projected_ndvi.toFixed(3)} · ` : ''}
-                                      Water score {activeForecast.projected_water_score}/100
+                                      {activeForecast.cmip6_pr_delta_pct != null ? `CMIP6 Precip ${activeForecast.cmip6_pr_delta_pct > 0 ? '+' : ''}${activeForecast.cmip6_pr_delta_pct.toFixed(1)}%` : `Water ${activeForecast.projected_water_score}/100`}
                                     </i>
                                   </div>
                                   <div className="forecast-card">
                                     <span className="forecast-icon amber"><Wind size={15} /></span>
-                                    <small>HEAT, AIR &amp; AVOIDED LOSS</small>
-                                    <b className={avoidedLoss > 0 ? 'good-change' : 'caution-change'}>
-                                      {avoidedLoss >= 0 ? `+${avoidedLoss}` : avoidedLoss} pts vs BAU
+                                    <small>CMIP6 THERMAL &amp; AOI GAIN</small>
+                                    <b className={intvDeltaVsBase >= 0 ? 'good-change' : 'caution-change'}>
+                                      +{intvDeltaVsBase} vs Baseline ({stressAvoided >= 0 ? `+${stressAvoided}` : stressAvoided} vs SSP5-8.5)
                                     </b>
                                     <i>
-                                      Air {activeForecast.pollution_change_pct > 0 ? '+' : ''}{activeForecast.pollution_change_pct}% · {activeForecast.projected_lst_c != null ? `LST ${activeForecast.projected_lst_c.toFixed(1)} °C ` : ''}({activeForecast.lst_change_c > 0 ? '+' : ''}{activeForecast.lst_change_c} °C)
+                                      Air {activeForecast.pollution_change_pct > 0 ? '+' : ''}{activeForecast.pollution_change_pct}% · {activeForecast.projected_lst_c != null ? `LST ${activeForecast.projected_lst_c.toFixed(1)} °C ` : ''}({activeForecast.lst_change_c > 0 ? '+' : ''}{activeForecast.lst_change_c} °C{activeForecast.cmip6_tas_delta_c != null ? ` · CMIP6 ΔT ${activeForecast.cmip6_tas_delta_c > 0 ? '+' : ''}${activeForecast.cmip6_tas_delta_c.toFixed(2)}°C` : ''})
                                     </i>
                                   </div>
                                 </div>
@@ -1958,8 +1997,8 @@ function App() {
                                   <div className="trend-card forecast-chart-card">
                                     <div className="trend-head">
                                       <div>
-                                        <h2>Multi-Horizon Trajectory ({predictions?.baseline_year ?? 2026} → {(predictions?.baseline_year ?? 2026) + 10})</h2>
-                                        <p>Consistent satellite track compared against No-Action Theil-Sen drift &amp; Bounded Sustainable Intervention (with 90% CI bounds)</p>
+                                        <h2>Multi-Horizon Climate &amp; AOI Trajectory ({predictions?.baseline_year ?? 2026} → {(predictions?.baseline_year ?? 2026) + 10})</h2>
+                                        <p>20-year damped MODIS/ERA5 drift coupled with IPCC CMIP6 SSP2-4.5 Baseline, SSP5-8.5 High-Stress, and Additive Local Intervention (conformal 90% CI)</p>
                                       </div>
                                       {predictions?.plantable_headroom_pct != null && (
                                         <span className="demo-caption">PLANTABLE HEADROOM CAP: {predictions.plantable_headroom_pct.toFixed(1)}%</span>
@@ -1975,10 +2014,11 @@ function App() {
                                           <Legend wrapperStyle={{ fontSize: 11 }} />
                                           <ReferenceLine y={70} stroke="#4bc89044" strokeDasharray="4 4" />
                                           <ReferenceLine y={40} stroke="#ec686444" strokeDasharray="4 4" />
-                                          <Area type="monotone" dataKey="intervention_high" name="Intervention 90% High" stroke="none" fill="#4bc890" fillOpacity={0.09} />
-                                          <Area type="monotone" dataKey="no_action_low" name="BAU 90% Low" stroke="none" fill="#ec6864" fillOpacity={0.08} />
-                                          <Line type="monotone" dataKey="no_action_health" name="Scenario A: No Action (Theil-Sen)" stroke="#ec6864" strokeWidth={2.5} strokeDasharray="6 4" dot={{ r: 3.5 }} />
-                                          <Line type="monotone" dataKey="intervention_health" name="Scenario B: Sustainable Intervention" stroke="#4bc890" strokeWidth={2.5} dot={{ r: 3.5 }} />
+                                          <Area type="monotone" dataKey="intervention_high" name="Intervention 90% High" stroke="none" fill="#4bc890" fillOpacity={0.08} />
+                                          <Area type="monotone" dataKey="high_stress_low" name="SSP5-8.5 90% Low" stroke="none" fill="#ec6864" fillOpacity={0.08} />
+                                          <Line type="monotone" dataKey="high_stress_health" name="High-Stress (SSP5-8.5)" stroke="#ec6864" strokeWidth={2.2} strokeDasharray="6 4" dot={{ r: 3 }} />
+                                          <Line type="monotone" dataKey="baseline_health" name="Baseline Drift (SSP2-4.5)" stroke="#50bce3" strokeWidth={2.5} dot={{ r: 3.5 }} />
+                                          <Line type="monotone" dataKey="intervention_health" name="Sustainable Intervention (+AOI)" stroke="#4bc890" strokeWidth={2.5} dot={{ r: 3.5 }} />
                                         </ComposedChart>
                                       </ResponsiveContainer>
                                     </div>
@@ -1990,7 +2030,7 @@ function App() {
                                     <div className="trend-head">
                                       <div>
                                         <h2>Bounded Local Intervention Simulator</h2>
-                                        <p>Test local AOI intensity within biome plantable headroom ({predictions?.plantable_headroom_pct?.toFixed(1) ?? 'N/A'}%) &amp; airshed PM2.5 cap (≤4.2%)</p>
+                                        <p>Additive sensitivity above Baseline Drift within plantable headroom ({predictions?.plantable_headroom_pct?.toFixed(1) ?? 'N/A'}%) &amp; airshed cap (≤4.2%)</p>
                                       </div>
                                       <button
                                         className="button primary"
@@ -2001,7 +2041,7 @@ function App() {
                                           void fetchPredictions(analysis.name, { treeEffort, waterEffort, airEffort })
                                             .then((p) => {
                                               setPredictions(p)
-                                              notify('Recalculated 2/5/10y sensitivity projections')
+                                              notify('Recalculated CMIP6 + 20y damped forecasts')
                                             })
                                             .finally(() => setSimBusy(false))
                                         }}
@@ -2030,8 +2070,8 @@ function App() {
                                     <div className="trend-card">
                                       <div className="trend-head">
                                         <div>
-                                          <h2>Mann-Kendall &amp; Theil-Sen Diagnostics</h2>
-                                          <p>Non-parametric slopes strictly across non-COVID years (excl. 2020)</p>
+                                          <h2>20-Year Secular &amp; Sentinel Diagnostics</h2>
+                                          <p>Damped Theil-Sen slopes &amp; Mann-Kendall p-values (excl. 2020 COVID-19 outlier)</p>
                                         </div>
                                       </div>
                                       <div className="diag-list">
@@ -2052,8 +2092,8 @@ function App() {
                                 <div className="trend-card" style={{ marginTop: 10 }}>
                                   <div className="trend-head">
                                     <div>
-                                      <h2>2, 5 &amp; 10-Year Scenario Comparison Matrix</h2>
-                                      <p>Business-as-Usual drift vs. Headroom-Capped Sustainable Intervention</p>
+                                      <h2>2, 5 &amp; 10-Year Climate &amp; Intervention Matrix</h2>
+                                      <p>Strict monotonic tracks: High-Stress (SSP5-8.5) ≤ Baseline Drift (SSP2-4.5) ≤ Sustainable Intervention (+AOI)</p>
                                     </div>
                                   </div>
                                   <div className="history-table-scroll">
@@ -2061,28 +2101,31 @@ function App() {
                                       <thead>
                                         <tr>
                                           <th>Horizon</th>
-                                          <th>No Action Health (90% CI)</th>
-                                          <th>Intervention Health (90% CI)</th>
-                                          <th>Net Gain</th>
+                                          <th>High-Stress SSP5-8.5 (90% CI)</th>
+                                          <th>Baseline SSP2-4.5 (90% CI)</th>
+                                          <th>Intervention +AOI (90% CI)</th>
+                                          <th>AOI Lift vs Base</th>
                                           <th>Tree / NDVI</th>
-                                          <th>LST Target</th>
+                                          <th>LST (SSP5 → Intv)</th>
                                           <th>Local Air Δ</th>
                                         </tr>
                                       </thead>
                                       <tbody>
                                         {([2, 5, 10] as const).map((h) => {
-                                          const bRow = predictions?.forecasts.find((f) => f.horizon_years === h && f.scenario === 'no_action')
+                                          const hRow = predictions?.forecasts.find((f) => f.horizon_years === h && (f.scenario === 'high_stress' || f.scenario === 'no_action'))
+                                          const bRow = predictions?.forecasts.find((f) => f.horizon_years === h && f.scenario === 'baseline_drift')
                                           const iRow = predictions?.forecasts.find((f) => f.horizon_years === h && f.scenario === 'sustainable_intervention')
                                           if (!bRow || !iRow) return null
-                                          const net = iRow.projected_health_score - bRow.projected_health_score
+                                          const netVsBase = iRow.projected_health_score - bRow.projected_health_score
                                           return (
                                             <tr key={h} className={horizon === h ? 'selected-year-row' : ''}>
                                               <td>+<b>{h}</b> Yr ({(predictions?.baseline_year ?? 2026) + h})</td>
+                                              <td>{hRow ? <span className={`year-score-pill pill-${hRow.projected_stress_level ?? 'red'}`}>{hRow.projected_health_score}/100 ({hRow.health_ci_low}–{hRow.health_ci_high})</span> : '—'}</td>
                                               <td><span className={`year-score-pill pill-${bRow.projected_stress_level ?? 'yellow'}`}>{bRow.projected_health_score}/100 ({bRow.health_ci_low}–{bRow.health_ci_high})</span></td>
                                               <td><span className={`year-score-pill pill-${iRow.projected_stress_level ?? 'green'}`}>{iRow.projected_health_score}/100 ({iRow.health_ci_low}–{iRow.health_ci_high})</span></td>
-                                              <td className="good-text">+{net} pts</td>
+                                              <td className="good-text">+{netVsBase} pts</td>
                                               <td>{iRow.projected_tree_pct != null ? `${iRow.projected_tree_pct.toFixed(1)}%` : `+${iRow.vegetation_change_pct}%`} ({iRow.projected_ndvi?.toFixed(3) ?? '—'})</td>
-                                              <td>{bRow.projected_lst_c?.toFixed(1) ?? '—'}°C → {iRow.projected_lst_c?.toFixed(1) ?? '—'}°C</td>
+                                              <td>{hRow?.projected_lst_c?.toFixed(1) ?? bRow.projected_lst_c?.toFixed(1) ?? '—'}°C → {iRow.projected_lst_c?.toFixed(1) ?? '—'}°C</td>
                                               <td>{iRow.pollution_change_pct.toFixed(1)}% (local)</td>
                                             </tr>
                                           )
@@ -2100,11 +2143,11 @@ function App() {
                       <div className="forecast-caveat" style={{ marginTop: 12 }}>
                         <CircleHelp size={14} />
                         <span>
-                          <b>Model:</b> {activeForecast?.model_used ?? 'Theil-Sen / Mann-Kendall + Monte Carlo 90% CI'}.
-                          {activeForecast?.health_ci_low != null && activeForecast?.health_ci_high != null && (
-                            <> 90% CI health range: <b>{activeForecast.health_ci_low}–{activeForecast.health_ci_high}/100</b> ({activeForecast.trend_significance ?? 'Moderate'}).</>
+                          <b>Model:</b> {activeForecast?.model_used ?? 'CMIP6 + Damped 20y Trend + Conformal CI'}.
+                          {predictions?.backtest && (
+                            <> <b>Validation:</b> {predictions.backtest.reliability_reason}.</>
                           )}
-                          {' '}Intervention scenarios report literature-bounded AOI sensitivity ranges and do not attribute regional PM2.5 reductions to local tree planting alone.
+                          {' '}Intervention scenarios report literature-bounded AOI sensitivity ranges additive over SSP2-4.5 Baseline Drift and do not attribute regional PM2.5 cuts to local tree planting alone.
                         </span>
                       </div>
 

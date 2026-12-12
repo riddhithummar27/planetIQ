@@ -68,7 +68,10 @@ def test_random_forest_and_xgboost_pipeline():
         ),
     ]
     forecasts = model_suite.forecast(stressed, history, scores)
-    assert len(forecasts) == 6
+    assert len(forecasts) == 9
+    for h in (2, 5, 10):
+        by_s = {f.scenario: f for f in forecasts if f.horizon_years == h}
+        assert by_s["high_stress"].projected_health_score <= by_s["baseline_drift"].projected_health_score <= by_s["sustainable_intervention"].projected_health_score
     recs = generate_recommendations("Bandra West", stressed, scores)
     alerts = detect_alerts("Bandra West", stressed, scores, history)
     assert len(recs) == 3

@@ -122,7 +122,7 @@ class HistoricalYearRecord(BaseModel):
 
 class ScenarioProjection(BaseModel):
     horizon_years: Literal[2, 5, 10]
-    scenario: Literal["no_action", "sustainable_intervention"]
+    scenario: Literal["baseline_drift", "high_stress", "sustainable_intervention", "no_action"]
     health_score: int = Field(..., ge=0, le=100)
     veg_delta_pct: float
     water_delta_pct: float

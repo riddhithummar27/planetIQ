@@ -121,7 +121,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 9
+            meta.get("schema_version") == 10
             and abs(existing.latitude - req.lat) < 0.0015
             and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
@@ -337,7 +337,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     }
 
     analysis_meta = {
-        "schema_version": 9,
+        "schema_version": 10,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,
@@ -393,7 +393,7 @@ async def get_predictions(
     air_effort: float = Query(default=1.0, ge=0.2, le=1.5),
     db: Session = Depends(get_db),
 ) -> PredictionsResponse:
-    """Run multi-pillar Theil-Sen, Monte Carlo 90% CI & bounded 2/5/10y sensitivity forecasts + live web research."""
+    """Run CMIP6 + damped 20y Theil-Sen, rolling hindcast conformal CI & additive 3-track 2/5/10y forecasts."""
     _require_db()
     loc = get_location_by_name(db, location_name)
     if loc is None:
@@ -407,7 +407,8 @@ async def get_predictions(
         vegetation_score=analysis.scores.vegetation_score,
         pollution_score=analysis.scores.pollution_score,
     )
-    forecasts, trajectory, diagnostics, headroom = model_suite.forecast_bundle(
+    prov = analysis.provenance or {}
+    forecasts, trajectory, diagnostics, backtest, cmip6_out, headroom = model_suite.forecast_bundle(
         analysis.metrics,
         analysis.history,
         analysis.scores,
@@ -416,6 +417,8 @@ async def get_predictions(
         tree_effort=tree_effort,
         water_effort=water_effort,
         air_effort=air_effort,
+        climate_backbone_20y=prov.get("climate_backbone_20y"),
+        cmip6_forcing=prov.get("cmip6_forcing"),
     )
     return PredictionsResponse(
         location_name=analysis.name,
@@ -424,6 +427,8 @@ async def get_predictions(
         forecasts=forecasts,
         trajectory_series=trajectory,
         trend_diagnostics=diagnostics,
+        backtest=backtest,
+        cmip6_forcing=cmip6_out,
         plantable_headroom_pct=headroom,
         policy_research=policy_summary,
     )
@@ -460,7 +465,14 @@ async def export_report(
     if loc is None:
         raise HTTPException(status_code=404, detail=f"Location '{location_name}' has not been analyzed yet.")
     a = build_analysis_response(db, loc)
-    forecasts = model_suite.forecast(a.metrics, a.history, a.scores)
+    prov = a.provenance or {}
+    forecasts, _, _, backtest, _, _ = model_suite.forecast_bundle(
+        a.metrics,
+        a.history,
+        a.scores,
+        climate_backbone_20y=prov.get("climate_backbone_20y"),
+        cmip6_forcing=prov.get("cmip6_forcing"),
+    )
 
     tree_pct, water_pct, built_pct, other_pct = reconcile_land_cover_ratios(
         a.metrics.tree_ratio_pct, a.metrics.water_ratio_pct, a.metrics.built_ratio_pct
@@ -548,6 +560,7 @@ async def export_report(
         report=validated_report,
         forecasts=forecasts,
         policy_research=policy_research,
+        backtest=backtest,
     )
     return Response(
         content=pdf_bytes,

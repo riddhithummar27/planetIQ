@@ -227,11 +227,14 @@ class AnalysisResponse(BaseModel):
     provenance: dict[str, Any] = Field(default_factory=dict)
 
 
+ScenarioName = Literal["baseline_drift", "high_stress", "sustainable_intervention", "no_action"]
+
+
 class ForecastMetricDelta(BaseModel):
     """Projected indicator delta for a future horizon and scenario."""
 
     horizon_years: int
-    scenario: Literal["no_action", "sustainable_intervention"]
+    scenario: ScenarioName
     projected_health_score: int
     projected_water_score: int
     projected_vegetation_score: int
@@ -244,12 +247,60 @@ class ForecastMetricDelta(BaseModel):
     water_change_pct: float
     pollution_change_pct: float
     lst_change_c: float
+    cmip6_tas_delta_c: float | None = None
+    cmip6_pr_delta_pct: float | None = None
     health_ci_low: int | None = None
     health_ci_high: int | None = None
+    health_ci80_low: int | None = None
+    health_ci80_high: int | None = None
     theil_sen_slope_yr: float | None = None
     mann_kendall_p: float | None = None
     trend_significance: str = "Moderate"
-    model_used: str = "Theil-Sen / Mann-Kendall Trend + Literature-Bounded Sensitivity Ranges"
+    model_used: str = "Damped 20y Theil-Sen + NASA/GDDP-CMIP6 + Conformal CI"
+
+
+class ClimateYearPoint(BaseModel):
+    """Single annual observation from 20-year MODIS + ERA5-Land backbone."""
+
+    year: int
+    modis_ndvi: float | None = None
+    modis_evi: float | None = None
+    modis_lst_c: float | None = None
+    era5_precip_mm: float | None = None
+    era5_evap_mm: float | None = None
+    era5_water_balance_mm: float | None = None
+    era5_temp_c: float | None = None
+
+
+class CMIP6HorizonDelta(BaseModel):
+    """Multi-model NASA/GDDP-CMIP6 delta anomaly relative to 1995-2014 historical baseline."""
+
+    horizon_years: int
+    scenario: Literal["ssp245", "ssp585"]
+    model_count: int
+    tas_delta_c: float
+    tasmax_delta_c: float
+    pr_delta_pct: float
+    tas_spread_c: float = 0.0
+    pr_spread_pct: float = 0.0
+
+
+class BacktestSummary(BaseModel):
+    """Leakage-free rolling-origin hindcast validation metrics over the 20-year local series."""
+
+    history_span_years: int
+    folds_evaluated: int
+    mae_health_pts: float
+    rmse_health_pts: float
+    persistence_mae_pts: float
+    skill_vs_persistence: float
+    mae_ndvi: float | None = None
+    mae_lst_c: float | None = None
+    empirical_coverage_80: str = "80% conformal"
+    empirical_coverage_90: str = "90% conformal"
+    cmip6_model_count: int = 0
+    reliability_badge: Literal["High", "Medium", "Low"] = "Medium"
+    reliability_reason: str = ""
 
 
 class TrendDiagnostic(BaseModel):
@@ -264,21 +315,28 @@ class TrendDiagnostic(BaseModel):
 
 
 class ForecastTrajectoryPoint(BaseModel):
-    """Unified historical-to-2036 point for side-by-side BAU vs Intervention plotting."""
+    """Unified historical-to-2036 point for 3-track scenario plotting."""
 
     year: int
     label: str
     kind: Literal["observed", "projected"]
-    no_action_health: int
-    no_action_low: int
-    no_action_high: int
+    baseline_health: int
+    baseline_low: int
+    baseline_high: int
+    high_stress_health: int
+    high_stress_low: int
+    high_stress_high: int
     intervention_health: int
     intervention_low: int
     intervention_high: int
+    # Backward-compatible aliases
+    no_action_health: int = 0
+    no_action_low: int = 0
+    no_action_high: int = 0
 
 
 class PredictionsResponse(BaseModel):
-    """2, 5, and 10-year scenario forecasts + live researched schemes/blogs for a location."""
+    """2, 5, and 10-year CMIP6-coupled scenario forecasts + rolling hindcast diagnostics + live policy research."""
 
     location_name: str
     baseline_year: int
@@ -286,6 +344,8 @@ class PredictionsResponse(BaseModel):
     forecasts: list[ForecastMetricDelta]
     trajectory_series: list[ForecastTrajectoryPoint] = Field(default_factory=list)
     trend_diagnostics: list[TrendDiagnostic] = Field(default_factory=list)
+    backtest: BacktestSummary | None = None
+    cmip6_forcing: list[CMIP6HorizonDelta] = Field(default_factory=list)
     plantable_headroom_pct: float = 0.0
     policy_research: PolicyResearchSummary | None = None
 
