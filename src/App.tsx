@@ -1533,8 +1533,8 @@ function App() {
                       <div className="map-metric" key={m.name}><span>{m.name}</span><b>{m.value}<small>/100</small></b></div>
                     ))}
                       <div className="map-metric"><span>TREE / BUILT / WATER</span><b>{activeMetrics.tree_ratio_pct.toFixed(1)}%<small> / {activeMetrics.built_ratio_pct.toFixed(1)}% / {activeMetrics.water_ratio_pct.toFixed(1)}%</small></b></div>
-                      <div className="map-metric"><span>AIR QUALITY (PM2.5 &amp; AQI)</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ · EPA {Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)} · CPCB {Math.round(activeMetrics.india_cpcb_naqi ?? 0)} · EU {Math.round(activeMetrics.european_aqi ?? 0)}</small></b></div>
-                      <div className="map-metric"><span>LAND SURFACE TEMP</span><b>{activeMetrics.lst_c.toFixed(1)}<small> °C</small></b></div>
+                      <div className="map-metric"><span>AIR QUALITY (PM2.5 &amp; 24H-EQUIV AQI)</span><b>{activeMetrics.pm25.toFixed(1)}<small> µg/m³ ({(activeMetrics.who_2021_annual_ratio ?? activeMetrics.pm25 / 5).toFixed(1)}x WHO) · EPA {Math.round(activeMetrics.us_epa_aqi ?? activeMetrics.aqi)} · CPCB {Math.round(activeMetrics.india_cpcb_naqi ?? 0)} · EU {Math.round(activeMetrics.european_aqi ?? 0)}</small></b></div>
+                      <div className="map-metric"><span>SURFACE TEMP &amp; BIOME</span><b>{activeMetrics.lst_c.toFixed(1)}<small> °C{activeMetrics.koppen_class ? ` · ${activeMetrics.koppen_class}` : ''}</small></b></div>
                     <div className="map-metric"><span>OSM CONTEXT</span><b>{analysis?.osm_context.green_features ?? 0}<small> parks · {analysis?.osm_context.water_features ?? 0} water</small></b></div>
                   </>
                 ) : (
@@ -1906,7 +1906,13 @@ function App() {
                       )}
                       <div className="forecast-caveat">
                         <CircleHelp size={14} />
-                        <span><b>Model:</b> {activeForecast?.model_used ?? 'Annualized Trend & Intervention Sensitivity Model'}. Compares non-linear drift continuation against tree planting, water conservation, and emission controls.</span>
+                        <span>
+                          <b>Model:</b> {activeForecast?.model_used ?? 'Theil-Sen / Mann-Kendall Non-Parametric Trend (90% CI)'}.
+                          {activeForecast?.health_ci_low != null && activeForecast?.health_ci_high != null && (
+                            <> 90% CI health range: <b>{activeForecast.health_ci_low}–{activeForecast.health_ci_high}/100</b>.</>
+                          )}
+                          {' '}Intervention scenarios report literature-bounded AOI sensitivity ranges and do not attribute regional PM2.5 reductions to local tree planting alone.
+                        </span>
                       </div>
 
                       {predictions?.policy_research && (

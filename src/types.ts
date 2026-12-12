@@ -62,8 +62,21 @@ export interface SpectralMetrics {
   india_cpcb_naqi?: number
   european_aqi?: number
   aqi_category?: string
+  aqi_basis?: string
   aqi_source?: string
   soil_wetness_index?: number | null
+  rural_lst_c?: number | null
+  lst_anomaly_c?: number
+  jrc_water_occurrence_pct?: number
+  jrc_water_change_pct?: number
+  coastal_ocean_masked?: boolean
+  ocean_fraction_pct?: number
+  who_2021_annual_ratio?: number
+  national_annual_limit_ug_m3?: number
+  national_annual_ratio?: number
+  koppen_class?: string
+  koppen_group?: string
+  ecoregion_name?: string
 }
 
 export interface ComponentScores {
@@ -132,6 +145,8 @@ export interface HistoricalPoint {
   vegetation_score: number
   pollution_score: number
   health_score: number
+  is_covid_anomaly?: boolean
+  methodology_track?: string
 }
 
 export interface RecommendationItem {
@@ -173,6 +188,7 @@ export interface AnalysisResponse {
   satellite_tile_url: string
   landcover_source?: string
   data_source: string
+  provenance?: Record<string, unknown>
 }
 
 export interface ForecastMetricDelta {
@@ -186,6 +202,10 @@ export interface ForecastMetricDelta {
   water_change_pct: number
   pollution_change_pct: number
   lst_change_c: number
+  health_ci_low?: number | null
+  health_ci_high?: number | null
+  theil_sen_slope_yr?: number | null
+  mann_kendall_p?: number | null
   model_used: string
 }
 

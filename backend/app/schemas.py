@@ -63,7 +63,6 @@ class SpectralMetrics(BaseModel):
     water_ratio_pct: float = 0.0
     built_ratio_pct: float = 0.0
     other_ratio_pct: float = 0.0
-    other_ratio_pct: float = 0.0
     air_pollution_ratio_pct: float = 0.0
     pm25: float = 0.0
     pm10: float = 0.0
@@ -72,8 +71,25 @@ class SpectralMetrics(BaseModel):
     india_cpcb_naqi: float = 0.0
     european_aqi: float = 0.0
     aqi_category: str = ""
-    aqi_source: str = "Open-Meteo Copernicus CAMS"
+    aqi_basis: str = "24h-equivalent from full-year mean"
+    aqi_source: str = "Open-Meteo Copernicus CAMS (CC BY 4.0)"
     soil_wetness_index: float | None = None
+    # Harmonized EO & hydrological context
+    rural_lst_c: float | None = None
+    lst_anomaly_c: float = 0.0
+    jrc_water_occurrence_pct: float = 0.0
+    jrc_water_change_pct: float = 0.0
+    inland_water_ndci: float | None = None
+    inland_water_turbidity: float | None = None
+    coastal_ocean_masked: bool = False
+    ocean_fraction_pct: float = 0.0
+    who_2021_annual_ratio: float = 0.0
+    national_annual_limit_ug_m3: float = 10.0
+    national_annual_ratio: float = 0.0
+    koppen_class: str = ""
+    koppen_group: str = ""
+    ecoregion_name: str = ""
+    biome_num: int = 0
 
 
 class ComponentScores(BaseModel):
@@ -152,6 +168,8 @@ class HistoricalPoint(BaseModel):
     vegetation_score: int
     pollution_score: int
     health_score: int
+    is_covid_anomaly: bool = False
+    methodology_track: str = "consistent_satellite_2020_2025"
 
 
 class RecommendationItem(BaseModel):
@@ -197,11 +215,12 @@ class AnalysisResponse(BaseModel):
     recommendations: list[RecommendationItem]
     alerts: list[AlertItem]
     satellite_tile_url: str = ""
-    landcover_source: str = "Google Dynamic World V1 (10m, observed year)"
+    landcover_source: str = "Google Dynamic World V1 + ESA WorldCover v200 (10m fused)"
     data_source: str = (
-        "Google Earth Engine (Sentinel-2, Dynamic World V1 10m, Landsat, Sentinel-5P) "
-        "+ Open-Meteo Copernicus CAMS & ERA5 + NASA POWER"
+        "Google Earth Engine (Sentinel-2 Cloud Score+, Dynamic World V1 + ESA WorldCover, Landsat C2, "
+        "Sentinel-5P OFFL, JRC GSW v1.4, RESOLVE 2017) + Open-Meteo CAMS/ERA5 (CC BY 4.0) + NASA POWER"
     )
+    provenance: dict[str, Any] = Field(default_factory=dict)
 
 
 class ForecastMetricDelta(BaseModel):
@@ -217,7 +236,11 @@ class ForecastMetricDelta(BaseModel):
     water_change_pct: float
     pollution_change_pct: float
     lst_change_c: float
-    model_used: str = "Annualized Trend & Intervention Sensitivity Model"
+    health_ci_low: int | None = None
+    health_ci_high: int | None = None
+    theil_sen_slope_yr: float | None = None
+    mann_kendall_p: float | None = None
+    model_used: str = "Theil-Sen / Mann-Kendall Trend + Literature-Bounded Sensitivity Ranges"
 
 
 class PredictionsResponse(BaseModel):

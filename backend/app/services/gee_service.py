@@ -71,16 +71,36 @@ def initialize_gee() -> tuple[bool, str]:
         )
 
 
-def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int = 65) -> ee.Image:
-    """Build Sentinel-2 SR composite with SCL cloud/shadow/cirrus pixel masking and NDVI/EVI/NDWI/MNDWI/NDBI."""
+def _growing_season_range(year: int, lat: float) -> tuple[str, str, str]:
+    """Return hemisphere-aware optical growing-season window plus human label."""
+    if lat >= 52.0:
+        return f"{year}-05-01", f"{year}-09-30", "Boreal/Sub-Arctic Growing Season (May-Sep)"
+    if lat >= 15.0:
+        return f"{year}-04-01", f"{year}-10-31", "Northern Growing Season (Apr-Oct)"
+    if lat <= -15.0:
+        return f"{year - 1}-10-01", f"{year}-04-30", "Southern Growing Season (Oct-Apr)"
+    return f"{year}-01-01", f"{year}-12-31", "Tropical Perennial Cycle (Jan-Dec)"
+
+
+def _s2_collection(aoi: ee.Geometry, start: str, end: str, max_cloud: int = 65) -> ee.ImageCollection:
+    """Build Cloud Score+ linked Sentinel-2 SR collection with strict clear-sky mask and water proxies."""
+    cs_plus = ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED").filterBounds(aoi).filterDate(start, end)
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(aoi)
+        .filterDate(start, end)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud))
+        .linkCollection(cs_plus, ["cs_cdf"])
+    )
+
     def mask_and_indices(img: ee.Image) -> ee.Image:
         scl = img.select("SCL")
-        # SCL: 3=cloud shadow, 8=cloud med, 9=cloud high, 10=cirrus, 11=snow/ice
         clear_scl = scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))
         qa = img.select("QA60")
         clear_qa = qa.bitwiseAnd(1 << 10).eq(0).And(qa.bitwiseAnd(1 << 11).eq(0))
-        cloud_mask = clear_scl.And(clear_qa)
-        scaled = img.select(["B2", "B3", "B4", "B8", "B11"]).multiply(0.0001)
+        cs_mask = img.select("cs_cdf").gte(0.60)
+        cloud_mask = clear_scl.And(clear_qa).And(cs_mask)
+        scaled = img.select(["B2", "B3", "B4", "B5", "B8", "B11"]).multiply(0.0001)
         ndvi = scaled.normalizedDifference(["B8", "B4"]).rename("ndvi")
         evi = scaled.expression(
             "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
@@ -89,38 +109,51 @@ def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int =
         ndwi = scaled.normalizedDifference(["B3", "B8"]).rename("ndwi")
         mndwi = scaled.normalizedDifference(["B3", "B11"]).rename("mndwi")
         ndbi = scaled.normalizedDifference(["B11", "B8"]).rename("ndbi")
-        return img.addBands([ndvi, evi, ndwi, mndwi, ndbi]).updateMask(cloud_mask)
+        ndci = scaled.normalizedDifference(["B5", "B4"]).rename("ndci")
+        turb = scaled.select("B4").divide(scaled.select("B3").max(0.005)).rename("turbidity_raw")
+        return img.addBands([ndvi, evi, ndwi, mndwi, ndbi, ndci, turb]).updateMask(cloud_mask)
 
-    col = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
-        .filterBounds(aoi)
-        .filterDate(start, end)
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", max_cloud))
-        .map(mask_and_indices)
-    )
-    return col.select(["ndvi", "evi", "ndwi", "mndwi", "ndbi"]).median()
+    return s2.map(mask_and_indices)
 
 
-def _landsat_lst_range(aoi: ee.Geometry, start: str, end: str) -> ee.Image:
-    """Compute Landsat 8/9 Land Surface Temperature in Celsius."""
+def _s2_composite_range(aoi: ee.Geometry, start: str, end: str, max_cloud: int = 65) -> tuple[ee.Image, ee.ImageCollection]:
+    col = _s2_collection(aoi, start, end, max_cloud=max_cloud)
+    img = col.select(["ndvi", "evi", "ndwi", "mndwi", "ndbi", "ndci", "turbidity_raw"]).median()
+    return img, col
+
+
+def _landsat_lst_collection(aoi: ee.Geometry, start: str, end: str) -> ee.ImageCollection:
+    """Compute USGS Landsat 8/9 Collection 2 ST_B10 LST (C) with strict QA_PIXEL bits 0-4 mask."""
     def prep_lst(img: ee.Image) -> ee.Image:
         qa = img.select("QA_PIXEL")
-        clear = qa.bitwiseAnd(1 << 3).eq(0).And(qa.bitwiseAnd(1 << 4).eq(0))
+        # Mask fill(0), dilated cloud(1), cirrus(2), cloud(3), cloud shadow(4)
+        clear = qa.bitwiseAnd(31).eq(0)
         lst_c = img.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("lst_c")
-        return lst_c.updateMask(clear)
+        valid_temp = lst_c.gt(-45.0).And(lst_c.lt(75.0))
+        return lst_c.updateMask(clear.And(valid_temp))
 
     l8 = ee.ImageCollection("LANDSAT/LC08/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
     l9 = ee.ImageCollection("LANDSAT/LC09/C02/T1_L2").filterBounds(aoi).filterDate(start, end).map(prep_lst)
-    return l8.merge(l9).median()
+    return l8.merge(l9)
+
+
+def _landsat_lst_range(aoi: ee.Geometry, start: str, end: str) -> tuple[ee.Image, ee.ImageCollection]:
+    col = _landsat_lst_collection(aoi, start, end)
+    return col.median(), col
 
 
 def _s5p_range(aoi: ee.Geometry, start: str, end: str, use_nrti: bool = False) -> ee.Image:
-    """Aggregate Sentinel-5P TROPOMI NO2, SO2, CO, and Absorbing Aerosol Index."""
+    """Aggregate Sentinel-5P TROPOMI NO2 (OFFL qa>=0.75 + cloud<0.35), SO2, CO, and Aerosol Index."""
     tier = "NRTI" if use_nrti else "OFFL"
+
+    def _mask_no2_cloud(img: ee.Image) -> ee.Image:
+        return img.updateMask(img.select("cloud_fraction").lt(0.35))
+
     no2 = (
         ee.ImageCollection(f"COPERNICUS/S5P/{tier}/L3_NO2")
         .filterBounds(aoi)
         .filterDate(start, end)
+        .map(_mask_no2_cloud)
         .select("tropospheric_NO2_column_number_density")
         .mean()
         .multiply(1e6)
@@ -155,24 +188,62 @@ def _s5p_range(aoi: ee.Geometry, start: str, end: str, use_nrti: bool = False) -
     return ee.Image.cat([no2, so2, co, aer])
 
 
-def _worldcover_ratios() -> ee.Image:
-    """Fallback 10m ESA WorldCover v200 (2021 baseline) percentage bands when Dynamic World has no scenes."""
+def _fused_landcover_and_hydrology(
+    aoi: ee.Geometry,
+    start: str,
+    end: str,
+    s2_img: ee.Image,
+) -> ee.Image:
+    """
+    Fuse Dynamic World V1 (10m) with ESA WorldCover v200, JRC Global Surface Water v1.4, and DEM
+    elevation to recover small urban green pockets, suppress shadow-as-water artifacts, mask coastal
+    oceans, and compute inland water optical proxies.
+    """
     wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
-    tree_pct = wc.eq(10).Or(wc.eq(95)).multiply(100).rename("tree_ratio_pct")
-    water_pct = wc.eq(80).Or(wc.eq(90)).multiply(100).rename("water_ratio_pct")
-    built_pct = wc.eq(50).multiply(100).rename("built_ratio_pct")
-    return ee.Image.cat([tree_pct, water_pct, built_pct]).toFloat()
-
-
-def _dynamic_world_ratios(aoi: ee.Geometry, start: str, end: str) -> ee.Image:
-    """Return 10m Google Dynamic World V1 annual discrete class ratios (0 or 100) for tree, water, and built."""
     dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(aoi).filterDate(start, end)
-    lbl = dw.select("label").mode()
-    tree_pct = lbl.eq(1).multiply(100).rename("tree_ratio_pct")
-    water_pct = lbl.eq(0).multiply(100).rename("water_ratio_pct")
-    built_pct = lbl.eq(6).multiply(100).rename("built_ratio_pct")
-    dw_img = ee.Image.cat([tree_pct, water_pct, built_pct]).toFloat()
-    return ee.Image(ee.Algorithms.If(dw.size().gt(0), dw_img, _worldcover_ratios()))
+    dw_lbl = ee.Image(ee.Algorithms.If(dw.size().gt(0), dw.select("label").mode(), ee.Image.constant(-1)))
+
+    jrc = ee.Image("JRC/GSW1_4/GlobalSurfaceWater")
+    jrc_occ = jrc.select("occurrence").unmask(0).rename("jrc_water_occurrence_pct")
+    jrc_chg = jrc.select("change_abs").unmask(0).rename("jrc_water_change_pct")
+    dem = ee.Image("USGS/GTOPO30").select("elevation").unmask(10)
+
+    ndvi = s2_img.select("ndvi").unmask(0.0)
+    mndwi = s2_img.select("mndwi").unmask(-0.3)
+    ndbi = s2_img.select("ndbi").unmask(0.0)
+
+    # Ocean / coastal seawater mask: sea-level persistent deep water (>90% occurrence at <=1m elevation)
+    ocean_mask = dem.lte(1).And(wc.eq(80).Or(dw_lbl.eq(0))).And(jrc_occ.gte(90))
+    ocean_pct = ocean_mask.multiply(100).rename("ocean_fraction_pct")
+
+    # Suppress shadow-as-water false positives: require optical MNDWI > 0 or JRC persistence >= 15%
+    water_raw = dw_lbl.eq(0).Or(wc.eq(80)).And(ocean_mask.Not())
+    inland_water_mask = water_raw.And(mndwi.gt(0.0).Or(jrc_occ.gte(15)))
+    water_pct = inland_water_mask.multiply(100).rename("water_ratio_pct")
+
+    # Recover missed urban green pockets using WorldCover + Sentinel-2 NDVI/NDBI alongside Dynamic World trees
+    dw_tree = dw_lbl.eq(1)
+    wc_green = wc.eq(10).Or(wc.eq(95))
+    urban_pocket_green = (dw_lbl.eq(6).Or(dw_lbl.eq(7)).Or(wc.eq(30)).Or(wc.eq(50))).And(ndvi.gte(0.32)).And(ndbi.lt(0.05))
+    tree_mask = dw_tree.Or(wc_green).Or(urban_pocket_green).And(inland_water_mask.Not()).And(ocean_mask.Not())
+    tree_pct = tree_mask.multiply(100).rename("tree_ratio_pct")
+
+    built_mask = dw_lbl.eq(6).Or(wc.eq(50)).And(tree_mask.Not()).And(inland_water_mask.Not()).And(ocean_mask.Not())
+    built_pct = built_mask.multiply(100).rename("built_ratio_pct")
+
+    inland_ndci = s2_img.select("ndci").updateMask(inland_water_mask).rename("inland_water_ndci")
+    inland_turb = s2_img.select("turbidity_raw").updateMask(inland_water_mask).rename("inland_water_turbidity")
+
+    return ee.Image.cat([
+        tree_pct,
+        water_pct,
+        built_pct,
+        ocean_pct,
+        jrc_occ,
+        jrc_chg,
+        inland_ndci,
+        inland_turb,
+    ]).toFloat()
 
 
 def _combined_stack_range(
@@ -180,35 +251,43 @@ def _combined_stack_range(
     start: str,
     end: str,
     use_nrti: bool = False,
-    max_cloud: int = 45,
+    max_cloud: int = 55,
+    s5p_start: str | None = None,
+    s5p_end: str | None = None,
 ) -> ee.Image:
-    s2 = _s2_composite_range(aoi, start, end, max_cloud=max_cloud)
-    bands = [
-        s2,
-        _landsat_lst_range(aoi, start, end),
-        _s5p_range(aoi, start, end, use_nrti=use_nrti),
-        _dynamic_world_ratios(aoi, start, end),
-    ]
-    return ee.Image.cat(bands)
+    s2_img, _ = _s2_composite_range(aoi, start, end, max_cloud=max_cloud)
+    lst_img, _ = _landsat_lst_range(aoi, start, end)
+    s5p_img = _s5p_range(aoi, s5p_start or start, s5p_end or end, use_nrti=use_nrti)
+    lc_img = _fused_landcover_and_hydrology(aoi, start, end, s2_img)
+    return ee.Image.cat([s2_img, lst_img, s5p_img, lc_img])
 
 
-def _props_to_metrics(props: dict[str, Any]) -> SpectralMetrics:
+def _props_to_metrics(props: dict[str, Any], rural_lst_c: float | None = None) -> SpectralMetrics:
     def f(key: str, default: float) -> float:
         val = props.get(key)
         return float(val) if val is not None else default
+
+    def f_opt(key: str) -> float | None:
+        val = props.get(key)
+        return round(float(val), 3) if val is not None else None
 
     ndbi = f("ndbi", 0.0)
     raw_built = max(0.0, min(100.0, f("built_ratio_pct", max(2.0, min(98.0, (ndbi + 0.35) / 0.70 * 100.0)))))
     raw_tree = max(0.0, min(100.0, f("tree_ratio_pct", 0.0)))
     raw_water = max(0.0, min(100.0, f("water_ratio_pct", 0.0)))
+    ocean_pct = round(max(0.0, min(100.0, f("ocean_fraction_pct", 0.0))), 1)
     tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(raw_tree, raw_water, raw_built)
     urban_fraction = max(0.02, min(0.98, built_r / 100.0 if built_r > 0 else (ndbi + 0.35) / 0.70))
+    lst_val = round(f("lst_c", 29.0), 2)
+    lst_anom = round(lst_val - rural_lst_c, 2) if rural_lst_c is not None else 0.0
     return SpectralMetrics(
         ndvi=round(f("ndvi", 0.25), 4),
         evi=round(f("evi", 0.20), 4),
         ndwi=round(f("ndwi", -0.10), 4),
         mndwi=round(f("mndwi", -0.12), 4),
-        lst_c=round(f("lst_c", 29.0), 2),
+        lst_c=lst_val,
+        rural_lst_c=round(rural_lst_c, 2) if rural_lst_c is not None else None,
+        lst_anomaly_c=lst_anom,
         no2_umol_m2=round(max(0.0, f("no2_umol_m2", 45.0)), 2),
         so2_umol_m2=round(max(0.0, f("so2_umol_m2", 60.0)), 2),
         co_mmol_m2=round(max(0.0, f("co_mmol_m2", 26.0)), 2),
@@ -218,6 +297,12 @@ def _props_to_metrics(props: dict[str, Any]) -> SpectralMetrics:
         water_ratio_pct=water_r,
         built_ratio_pct=built_r,
         other_ratio_pct=other_r,
+        jrc_water_occurrence_pct=round(f("jrc_water_occurrence_pct", 0.0), 1),
+        jrc_water_change_pct=round(f("jrc_water_change_pct", 0.0), 1),
+        inland_water_ndci=f_opt("inland_water_ndci"),
+        inland_water_turbidity=f_opt("inland_water_turbidity"),
+        coastal_ocean_masked=ocean_pct >= 15.0,
+        ocean_fraction_pct=ocean_pct,
     )
 
 
@@ -238,15 +323,24 @@ def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMet
     """Compute exact spatial average SpectralMetrics across all equal-area grid cells."""
     n = max(1, len(zone_metrics))
     avg = lambda attr: sum(float(getattr(m, attr)) for m in zone_metrics) / n
+
+    def avg_opt(attr: str) -> float | None:
+        vals = [getattr(m, attr) for m in zone_metrics if getattr(m, attr) is not None]
+        return round(sum(float(v) for v in vals) / len(vals), 3) if vals else None
+
     tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(
         avg("tree_ratio_pct"), avg("water_ratio_pct"), avg("built_ratio_pct")
     )
+    first = zone_metrics[0] if zone_metrics else None
+    ocean_pct = round(avg("ocean_fraction_pct"), 1)
     return SpectralMetrics(
         ndvi=round(avg("ndvi"), 4),
         evi=round(avg("evi"), 4),
         ndwi=round(avg("ndwi"), 4),
         mndwi=round(avg("mndwi"), 4),
         lst_c=round(avg("lst_c"), 2),
+        rural_lst_c=avg_opt("rural_lst_c"),
+        lst_anomaly_c=round(avg("lst_anomaly_c"), 2),
         no2_umol_m2=round(avg("no2_umol_m2"), 2),
         so2_umol_m2=round(avg("so2_umol_m2"), 2),
         co_mmol_m2=round(avg("co_mmol_m2"), 2),
@@ -256,6 +350,16 @@ def compute_aoi_mean_metrics(zone_metrics: list[SpectralMetrics]) -> SpectralMet
         water_ratio_pct=water_r,
         built_ratio_pct=built_r,
         other_ratio_pct=other_r,
+        jrc_water_occurrence_pct=round(avg("jrc_water_occurrence_pct"), 1),
+        jrc_water_change_pct=round(avg("jrc_water_change_pct"), 1),
+        inland_water_ndci=avg_opt("inland_water_ndci"),
+        inland_water_turbidity=avg_opt("inland_water_turbidity"),
+        coastal_ocean_masked=ocean_pct >= 15.0,
+        ocean_fraction_pct=ocean_pct,
+        biome_num=first.biome_num if first else 0,
+        ecoregion_name=first.ecoregion_name if first else "",
+        koppen_class=first.koppen_class if first else "",
+        koppen_group=first.koppen_group if first else "",
     )
 
 
@@ -264,8 +368,12 @@ def fetch_location_satellite_data(
     lon: float,
     radius_km: float = 1.0,
     target_year: int = 2025,
-) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str]:
-    """Query GEE for sub-zone metrics, annual Dynamic World 10m ratios, RGB tiles, and consistent history."""
+) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str, dict[str, Any]]:
+    """
+    Query GEE for sub-zone metrics using Cloud Score+ growing-season Sentinel-2, WorldCover+DynamicWorld
+    fusion, Landsat C2 LST + rural baseline buffer, Sentinel-5P OFFL NO2 (qa>=0.75), JRC GSW1_4, and
+    RESOLVE/ECOREGIONS/2017. Returns (grid_gdf, zone_metrics, history, tile_url, eo_provenance).
+    """
     ok, msg = initialize_gee()
     if not ok:
         raise GEEUnavailableError(msg)
@@ -274,25 +382,68 @@ def fetch_location_satellite_data(
     fc = _grid_to_ee_fc(grid_gdf)
     study_geom = fc.geometry().dissolve()
 
-    start, end = f"{target_year}-01-01", f"{target_year}-12-31"
-    stack = _combined_stack_range(study_geom, start, end)
+    gs_start, gs_end, gs_label = _growing_season_range(target_year, lat)
+    full_start, full_end = f"{target_year}-01-01", f"{target_year}-12-31"
+
+    # Check growing-season S2 clear scenes; widen to full calendar year only if persistent cloud cover leaves 0 scenes
+    _, gs_s2_col = _s2_composite_range(study_geom, gs_start, gs_end, max_cloud=65)
+    gs_s2_count = int(gs_s2_col.size().getInfo() or 0)
+    opt_start, opt_end = (gs_start, gs_end) if gs_s2_count > 0 else (full_start, full_end)
+    if gs_s2_count == 0:
+        gs_label = f"{gs_label} -> Full-year fallback"
+        _, full_s2_col = _s2_composite_range(study_geom, opt_start, opt_end, max_cloud=75)
+        s2_clear_scenes = int(full_s2_col.size().getInfo() or 0)
+    else:
+        s2_clear_scenes = gs_s2_count
+
+    _, l89_col = _landsat_lst_range(study_geom, opt_start, opt_end)
+    landsat_clear_scenes = int(l89_col.size().getInfo() or 0)
+
+    # Rural thermal reference buffer (3-12 km non-urban, non-water) for Urban Heat Island ΔLST anomaly
+    rural_lst_c: float | None = None
+    try:
+        wc_map = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map")
+        rural_ring = study_geom.buffer(12000).difference(study_geom.buffer(3000))
+        rural_img = _landsat_lst_range(rural_ring, opt_start, opt_end)[0].updateMask(wc_map.neq(50).And(wc_map.neq(80)))
+        rural_stat = rural_img.reduceRegion(reducer=ee.Reducer.mean(), geometry=rural_ring, scale=120, maxPixels=1e6).getInfo()
+        if rural_stat and rural_stat.get("lst_c") is not None:
+            rural_lst_c = float(rural_stat["lst_c"])
+    except Exception:  # noqa: BLE001
+        rural_lst_c = None
+
+    # RESOLVE Ecoregions 2017 biome lookup
+    biome_num, eco_name = 0, "Global Terrestrial"
+    try:
+        eco_feat = ee.FeatureCollection("RESOLVE/ECOREGIONS/2017").filterBounds(ee.Geometry.Point([lon, lat])).first()
+        eco_props = eco_feat.getInfo() or {}
+        props_e = eco_props.get("properties") or {}
+        biome_num = int(float(props_e.get("BIOME_NUM") or 0))
+        eco_name = str(props_e.get("ECO_NAME") or "Global Terrestrial")
+    except Exception:  # noqa: BLE001
+        biome_num, eco_name = 0, "Global Terrestrial"
+
+    stack = _combined_stack_range(
+        study_geom, opt_start, opt_end, use_nrti=False, max_cloud=65, s5p_start=full_start, s5p_end=full_end
+    )
     reduced = stack.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=30).getInfo()
 
     zone_metrics_by_idx: dict[int, SpectralMetrics] = {}
     for feat in reduced.get("features", []):
         props = feat.get("properties") or {}
         idx = int(props["zone_index"])
-        zone_metrics_by_idx[idx] = _props_to_metrics(props)
+        m_cell = _props_to_metrics(props, rural_lst_c=rural_lst_c)
+        m_cell.biome_num = biome_num
+        m_cell.ecoregion_name = eco_name
+        zone_metrics_by_idx[idx] = m_cell
 
     zone_metrics = [zone_metrics_by_idx[i] for i in range(len(grid_gdf))]
-    aoi_target_metrics = compute_aoi_mean_metrics(zone_metrics)
 
     # Generate live Sentinel-2 true-color RGB satellite tile URL for MapLibre
     s2_rgb = (
         ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
         .filterBounds(study_geom)
-        .filterDate(start, end)
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
+        .filterDate(opt_start, opt_end)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 35))
         .median()
     )
     satellite_tile_url = ""
@@ -305,10 +456,15 @@ def fetch_location_satellite_data(
     prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
 
     def _fetch_year(yr: int) -> HistoricalPoint:
-        yr_stats = _combined_stack_range(study_geom, f"{yr}-01-01", f"{yr}-12-31").reduceRegion(
-            reducer=ee.Reducer.mean(), geometry=study_geom, scale=40, maxPixels=1e7
-        ).getInfo()
-        m = _props_to_metrics(yr_stats or {})
+        y_opt_s, y_opt_e, _ = _growing_season_range(yr, lat)
+        y_full_s, y_full_e = f"{yr}-01-01", f"{yr}-12-31"
+        yr_stats = _combined_stack_range(
+            study_geom, y_opt_s, y_opt_e, use_nrti=False, max_cloud=70, s5p_start=y_full_s, s5p_end=y_full_e
+        ).reduceRegion(reducer=ee.Reducer.mean(), geometry=study_geom, scale=40, maxPixels=1e7).getInfo()
+        m = _props_to_metrics(yr_stats or {}, rural_lst_c=rural_lst_c)
+        m.biome_num = biome_num
+        m.ecoregion_name = eco_name
+        # Consistent historical satellite scoring track (no CAMS PM2.5 injection!)
         scores, _ = model_suite.evaluate(m)
         return HistoricalPoint(
             year=yr,
@@ -330,38 +486,55 @@ def fetch_location_satellite_data(
             vegetation_score=scores.vegetation_score,
             pollution_score=scores.pollution_score,
             health_score=scores.health_score,
+            is_covid_anomaly=(yr == 2020),
+            methodology_track="consistent_satellite_2020_2025",
         )
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         history = list(pool.map(_fetch_year, prior_years))
 
-    target_scores, _ = model_suite.evaluate(aoi_target_metrics)
+    aoi_sat = compute_aoi_mean_metrics(zone_metrics)
+    sat_scores, _ = model_suite.evaluate(aoi_sat)
     history.append(
         HistoricalPoint(
             year=target_year,
-            ndvi=aoi_target_metrics.ndvi,
-            evi=aoi_target_metrics.evi,
-            ndwi=aoi_target_metrics.ndwi,
-            mndwi=aoi_target_metrics.mndwi,
-            lst_c=aoi_target_metrics.lst_c,
-            no2_umol_m2=aoi_target_metrics.no2_umol_m2,
-            so2_umol_m2=aoi_target_metrics.so2_umol_m2,
-            co_mmol_m2=aoi_target_metrics.co_mmol_m2,
-            aerosol_index=aoi_target_metrics.aerosol_index,
-            urban_fraction=aoi_target_metrics.urban_fraction,
-            tree_ratio_pct=aoi_target_metrics.tree_ratio_pct,
-            water_ratio_pct=aoi_target_metrics.water_ratio_pct,
-            built_ratio_pct=aoi_target_metrics.built_ratio_pct,
-            other_ratio_pct=aoi_target_metrics.other_ratio_pct,
-            water_score=target_scores.water_score,
-            vegetation_score=target_scores.vegetation_score,
-            pollution_score=target_scores.pollution_score,
-            health_score=target_scores.health_score,
+            ndvi=aoi_sat.ndvi,
+            evi=aoi_sat.evi,
+            ndwi=aoi_sat.ndwi,
+            mndwi=aoi_sat.mndwi,
+            lst_c=aoi_sat.lst_c,
+            no2_umol_m2=aoi_sat.no2_umol_m2,
+            so2_umol_m2=aoi_sat.so2_umol_m2,
+            co_mmol_m2=aoi_sat.co_mmol_m2,
+            aerosol_index=aoi_sat.aerosol_index,
+            urban_fraction=aoi_sat.urban_fraction,
+            tree_ratio_pct=aoi_sat.tree_ratio_pct,
+            water_ratio_pct=aoi_sat.water_ratio_pct,
+            built_ratio_pct=aoi_sat.built_ratio_pct,
+            other_ratio_pct=aoi_sat.other_ratio_pct,
+            water_score=sat_scores.water_score,
+            vegetation_score=sat_scores.vegetation_score,
+            pollution_score=sat_scores.pollution_score,
+            health_score=sat_scores.health_score,
+            is_covid_anomaly=(target_year == 2020),
+            methodology_track="consistent_satellite_2020_2025",
         )
     )
     history.sort(key=lambda pt: pt.year)
 
-    return grid_gdf, zone_metrics, history, satellite_tile_url
+    eo_provenance = {
+        "growing_season_window": f"{opt_start} to {opt_end}",
+        "growing_season_label": gs_label,
+        "s2_clear_scenes": s2_clear_scenes,
+        "landsat_clear_scenes": landsat_clear_scenes,
+        "rural_lst_baseline_c": round(rural_lst_c, 2) if rural_lst_c is not None else None,
+        "resolve_biome_num": biome_num,
+        "resolve_ecoregion": eco_name,
+        "s2_cloud_mask": "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (cs_cdf >= 0.60) + SCL/QA60",
+        "s5p_quality_filter": "COPERNICUS/S5P/OFFL (qa_value >= 0.75 + cloud_fraction < 0.35)",
+        "water_hydrology_source": "JRC/GSW1_4/GlobalSurfaceWater + DynamicWorld/WorldCover fusion",
+    }
+    return grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance
 
 
 def _latest_pass_meta(collection_id: str, aoi: ee.Geometry, start: str, end: str, label: str) -> SatellitePassInfo:

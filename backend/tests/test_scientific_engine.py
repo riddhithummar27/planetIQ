@@ -265,19 +265,19 @@ def test_polygon_grid_and_all_scientific_endpoints():
 
 
 def test_us_epa_and_india_cpcb_aqi_breakpoints():
-    # External audit benchmark: PM2.5 = 62.4 ug/m3 -> US EPA > 150 (Unhealthy) & India CPCB ~108 (Moderately Polluted)
-    us_epa = compute_us_epa_aqi(pm2_5=62.4)
-    cpcb = compute_india_cpcb_naqi(pm2_5=62.4)
-    assert us_epa == 156.0
-    assert 105.0 <= cpcb <= 112.0
+    # Audit benchmarks: PM2.5 = 61.3 and 37.0 ug/m3
+    assert compute_us_epa_aqi(pm2_5=61.3) == 155.0
+    assert compute_india_cpcb_naqi(pm2_5=61.3) == 104.0
+    assert compute_eu_eaqi(pm2_5=61.3) == 66.0
 
-    # EU EAQI mathematical consistency benchmark: PM2.5 = 59.7 -> Very Poor (80-100), exact value = 88
-    assert compute_eu_eaqi(pm2_5=59.7) == 88.0
+    assert compute_us_epa_aqi(pm2_5=37.0) == 105.0
+    assert compute_india_cpcb_naqi(pm2_5=37.0) == 62.0
+    assert compute_eu_eaqi(pm2_5=37.0) == 53.0
 
     # Good baseline check
     assert compute_us_epa_aqi(pm2_5=6.0) < 50.0
     assert compute_india_cpcb_naqi(pm2_5=15.0) < 50.0
-    assert compute_eu_eaqi(pm2_5=8.0) < 20.0
+    assert compute_eu_eaqi(pm2_5=4.0) < 20.0
 
 
 def test_reconciled_composite_score_and_nonlinear_forecast():
@@ -292,11 +292,11 @@ def test_reconciled_composite_score_and_nonlinear_forecast():
     assert scores.health_score == expected_mean
 
     forecasts = model_suite.forecast(m, [], scores)
-    assert all("Annualized Trend" in f.model_used for f in forecasts)
-    no_2 = next(f for f in forecasts if f.horizon_years == 2 and f.scenario == "no_action")
-    no_10 = next(f for f in forecasts if f.horizon_years == 10 and f.scenario == "no_action")
-    # Verify non-linear saturation (10y change < 5x 2y change)
-    assert abs(no_10.vegetation_change_pct) < abs(no_2.vegetation_change_pct) * 4.5
+    assert all("Theil-Sen" in f.model_used or "Sensitivity" in f.model_used for f in forecasts)
+    si_10 = next(f for f in forecasts if f.horizon_years == 10 and f.scenario == "sustainable_intervention")
+    # Local canopy sensitivity decouples local planting from regional airshed PM2.5 (< 5%)
+    assert abs(si_10.pollution_change_pct) <= 5.0
+    assert si_10.health_ci_low is not None and si_10.health_ci_high is not None
 
 
 def test_aoi_mean_preserves_zero_water_and_consistency():

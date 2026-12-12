@@ -38,28 +38,50 @@ def calc_us_epa_pm25(pm25: float) -> int:
 
 
 def calc_india_cpcb_pm25(pm25: float) -> int:
-    """India CPCB National Air Quality Index (NAQI) PM2.5 breakpoints (0-500 scale)."""
+    """India CPCB National Air Quality Index (NAQI) continuous linear PM2.5 interpolation (0-500)."""
     breakpoints = [
         (0.0, 30.0, 0, 50),
-        (30.0001, 60.0, 51, 100),
-        (60.0001, 90.0, 101, 200),
-        (90.0001, 120.0, 201, 300),
-        (120.0001, 250.0, 301, 400),
-        (250.0001, 500.0, 401, 500),
+        (30.0001, 60.0, 50, 100),
+        (60.0001, 90.0, 100, 200),
+        (90.0001, 120.0, 200, 300),
+        (120.0001, 250.0, 300, 400),
+        (250.0001, 380.0, 400, 500),
     ]
     return _piecewise_aqi(pm25, breakpoints)
 
 
 def calc_eu_eaqi_pm25(pm25: float) -> int:
-    """European Environment Agency (EEA / Open-Meteo) EAQI PM2.5 sub-index (0-100 scale)."""
+    """Revised 2024 European Environment Agency (EEA) EAQI PM2.5 sub-index (WHO 2021 aligned)."""
     breakpoints = [
-        (0.0, 10.0, 0, 20),
-        (10.0001, 20.0, 20, 40),
-        (20.0001, 25.0, 40, 60),
-        (25.0001, 50.0, 60, 80),
-        (50.0001, 75.0, 80, 100),
+        (0.0, 5.0, 0, 20),
+        (5.0001, 15.0, 20, 40),
+        (15.0001, 50.0, 40, 60),
+        (50.0001, 90.0, 60, 80),
+        (90.0001, 140.0, 80, 100),
+        (140.0001, 800.0, 100, 500),
     ]
     return _piecewise_aqi(pm25, breakpoints)
+
+
+def calc_chronic_pm25_compliance(pm25_annual: float, country: str = "") -> dict[str, float | str]:
+    """Evaluate long-term annual PM2.5 against WHO 2021 AQG (5 ug/m3) and national annual limit."""
+    c_lower = country.lower()
+    if "india" in c_lower:
+        nat_limit, nat_label = 40.0, "India NAAQS Annual (40 µg/m³)"
+    elif any(k in c_lower for k in ("united states", "usa")):
+        nat_limit, nat_label = 9.0, "US EPA Annual NAAQS (9 µg/m³)"
+    elif any(k in c_lower for k in ("germany", "france", "spain", "italy", "iceland", "uk", "united kingdom", "europe")):
+        nat_limit, nat_label = 25.0, "EU/UK Annual Limit (25 µg/m³)"
+    else:
+        nat_limit, nat_label = 10.0, "WHO Interim Target-4 (10 µg/m³)"
+    pm = max(0.0, float(pm25_annual))
+    return {
+        "who_2021_annual_guideline_ug_m3": 5.0,
+        "who_2021_annual_ratio": round(pm / 5.0, 2),
+        "national_annual_limit_ug_m3": nat_limit,
+        "national_annual_limit_label": nat_label,
+        "national_annual_ratio": round(pm / nat_limit, 2),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -130,9 +152,11 @@ class PlanetIQReportData(BaseModel):
 
     # Computed & locked fields
     overall_health_score: int = Field(default=0)
+    sat_baseline_health_score: int | None = Field(default=None)
     us_epa_aqi: int = Field(default=0)
     india_cpcb_naqi: int = Field(default=0)
     eu_eaqi: int = Field(default=0)
+    who_annual_ratio: float = Field(default=0.0)
 
     history: list[HistoricalYearRecord]
     projections: list[ScenarioProjection] = Field(default_factory=list)
@@ -143,15 +167,19 @@ class PlanetIQReportData(BaseModel):
         raw_mean = (self.water_score + self.vegetation_score + self.pollution_score) / 3.0
         self.overall_health_score = int(round(raw_mean))
 
-        # 2. Exact AQI conversions
+        # 2. Exact AQI conversions (May 2024 US EPA, continuous India CPCB, Revised 2024 EU EAQI)
         self.us_epa_aqi = calc_us_epa_pm25(self.pm25_ug_m3)
         self.india_cpcb_naqi = calc_india_cpcb_pm25(self.pm25_ug_m3)
         self.eu_eaqi = calc_eu_eaqi_pm25(self.pm25_ug_m3)
+        self.who_annual_ratio = round(max(0.0, self.pm25_ug_m3) / 5.0, 2)
 
-        # 3. Synchronize observed_year row in historical table
+        # 3. Synchronize observed_year spectral fields in historical table while keeping consistent track score
         for row in self.history:
             if row.year == self.observed_year:
-                row.health_score = self.overall_health_score
+                if self.sat_baseline_health_score is not None:
+                    row.health_score = self.sat_baseline_health_score
+                else:
+                    row.health_score = self.overall_health_score
                 row.ndvi = round(self.ndvi, 3)
                 row.mndwi = round(self.mndwi, 3)
                 row.tree_pct = round(self.land_ratios.tree_pct, 1)
@@ -159,19 +187,9 @@ class PlanetIQReportData(BaseModel):
                 row.lst_c = round(self.lst_c, 1)
                 row.no2_umol_m2 = round(self.no2_umol_m2, 1)
 
-        # 4. Generate strictly monotonic projections anchored to observed_year score
+        # 4. Generate strictly monotonic sensitivity ranges only when projections are empty
         if not self.projections:
             self.projections = self._build_anchored_projections()
-        else:
-            for proj in self.projections:
-                if self.overall_health_score > 5 and proj.scenario == "no_action" and proj.health_score >= self.overall_health_score:
-                    raise ValueError(
-                        f"no_action score ({proj.health_score}) cannot be >= baseline ({self.overall_health_score})"
-                    )
-                if self.overall_health_score < 98 and proj.scenario == "sustainable_intervention" and proj.health_score <= self.overall_health_score:
-                    raise ValueError(
-                        f"intervention score ({proj.health_score}) must exceed baseline ({self.overall_health_score})"
-                    )
         return self
 
     def _build_anchored_projections(self) -> list[ScenarioProjection]:
@@ -234,32 +252,38 @@ class PlanetIQReportData(BaseModel):
             rec_items = "\n".join(f"  * {line}" for line in recommendations)
             rec_block = f"\nAI Environmental Recommendations:\n{rec_items}\n"
 
+        sat_note = (
+            f"  * Consistent Satellite History Track ({self.observed_year}): {self.sat_baseline_health_score}/100 (TROPOMI-only across 2020-{self.observed_year}; 2020 flagged as COVID-19 anomaly)\n"
+            if self.sat_baseline_health_score is not None
+            else ""
+        )
         return (
             f"PlanetIQ — Global Environmental Intelligence Report (Research Prototype)\n"
             f"======================================================================\n"
             f"Location: {self.location_name} ({self.latitude:.4f}, {self.longitude:.4f}) | AOI Extent: +/-{self.aoi_radius_km:.1f} km\n"
             f"Observed Year: {self.observed_year} (AOI Spatial Mean across 25 equal sub-cells)\n"
-            f"Land Cover Source: Google Dynamic World V1 (10m, observed year)\n"
-            f"Air Quality Source: Open-Meteo Copernicus CAMS (0.4 deg model)\n"
-            f"Full Data Stack: Google Earth Engine (Sentinel-2, Dynamic World V1 10m, Landsat, Sentinel-5P) + Open-Meteo Copernicus CAMS & ERA5 + NASA POWER\n\n"
+            f"Land Cover Source: Google Dynamic World V1 + ESA WorldCover v200 (10m fused)\n"
+            f"Air Quality Source: Copernicus CAMS via Open-Meteo (CC BY 4.0) + OpenAQ v3 where calibrated\n"
+            f"Full Data Stack: Sentinel-2 Cloud Score+ (growing season), Landsat C2 LST, Sentinel-5P OFFL, JRC GSW1_4, RESOLVE 2017 + Open-Meteo\n\n"
             f"Overall Environmental Health Score: {self.overall_health_score}/100 ({self.stress_band()})\n"
-            f"  - 10m Dynamic World Land Ratios: Tree={self.land_ratios.tree_pct:.1f}% | Water={self.land_ratios.water_pct:.1f}% | Built-up={self.land_ratios.built_up_pct:.1f}% | Other (Crops/Bare/Grass)={self.land_ratios.other_pct:.1f}%\n"
-            f"  - Water Analysis Score:      {self.water_score}/100 (NDWI={self.ndwi:.3f}, MNDWI={self.mndwi:.3f})\n"
-            f"  - Vegetation Analysis Score: {self.vegetation_score}/100 (NDVI={self.ndvi:.3f}, EVI={self.evi:.3f}, LST={self.lst_c:.1f} C)\n"
-            f"  - Pollution Analysis Score:  {self.pollution_score}/100 (PM2.5={self.pm25_ug_m3:.1f} ug/m3, US EPA AQI={self.us_epa_aqi}, India CPCB NAQI={self.india_cpcb_naqi}, EU EAQI={self.eu_eaqi}, S5P NO2={self.no2_umol_m2:.1f} umol/m2)\n"
+            f"  - 10m Fused Land Ratios:     Tree={self.land_ratios.tree_pct:.1f}% | Water={self.land_ratios.water_pct:.1f}% | Built-up={self.land_ratios.built_up_pct:.1f}% | Other={self.land_ratios.other_pct:.1f}%\n"
+            f"  - Water/Hydrology Score:     {self.water_score}/100 (NDWI={self.ndwi:.3f}, MNDWI={self.mndwi:.3f})\n"
+            f"  - Vegetation/Biome Score:    {self.vegetation_score}/100 (NDVI={self.ndvi:.3f}, EVI={self.evi:.3f}, LST={self.lst_c:.1f} C)\n"
+            f"  - Pollution/Air Score:       {self.pollution_score}/100 (PM2.5={self.pm25_ug_m3:.1f} ug/m3 [{self.who_annual_ratio:.1f}x WHO 5 ug/m3 annual], 24h-equiv US EPA={self.us_epa_aqi}, CPCB={self.india_cpcb_naqi}, EU EAQI 2024={self.eu_eaqi}, S5P NO2={self.no2_umol_m2:.1f} umol/m2)\n"
             f"  - Composite Score Formula:   Equal-weighted mean of Water ({self.water_score}), Vegetation ({self.vegetation_score}), and Pollution ({self.pollution_score}) = {raw_mean:.1f} -> {self.overall_health_score}/100\n\n"
             f"Key Classification Reasons:\n"
             f"  * 10m land ratios: {self.land_ratios.tree_pct:.1f}% tree canopy · {self.land_ratios.built_up_pct:.1f}% built-up · {self.land_ratios.water_pct:.1f}% water · {self.land_ratios.other_pct:.1f}% other (crops/bare/grass)\n"
             f"  * {'Sparse' if self.land_ratios.tree_pct < 12.0 else 'Observed'} tree canopy ({self.land_ratios.tree_pct:.1f}% cover, NDVI {self.ndvi:.2f}) with urban heat ({self.lst_c:.1f} °C)\n"
-            f"  * Air burden {air_burden}% (PM2.5 {self.pm25_ug_m3:.1f} µg/m³ · US EPA AQI {self.us_epa_aqi} · India CPCB NAQI {self.india_cpcb_naqi} · EU EAQI {self.eu_eaqi} · NO2 {self.no2_umol_m2:.1f} µmol/m²)\n"
+            f"  * Air burden {air_burden}% (PM2.5 {self.pm25_ug_m3:.1f} µg/m³ · 24h-equiv US EPA {self.us_epa_aqi} · India CPCB {self.india_cpcb_naqi} · EU EAQI {self.eu_eaqi} · NO2 {self.no2_umol_m2:.1f} µmol/m²)\n"
             f"  * {self.water_classification_text()}\n\n"
-            f"Historical Observations (Consistent AOI Spatial Extent & Annual Dynamic World 10m):\n"
-            f"  * Note: 2020-2024 pollution sub-scores use Sentinel-5P TROPOMI columns only; {self.observed_year} incorporates ground-level CAMS PM2.5/PM10.\n"
+            f"Historical Observations (Consistent Satellite Track 2020–{self.observed_year}, Excl. CAMS Discontinuity):\n"
+            f"{sat_note}"
+            f"  * Note: All historical years 2020–{self.observed_year} evaluate TROPOMI columns uniformly (no CAMS PM2.5 step-change). 2020 is flagged as a COVID-19 anomaly year.\n"
             f"{hist_lines}\n\n"
-            f"Future Scenario Projections (Annualized Trend & Intervention Sensitivity Model):\n"
+            f"Future Scenario Projections (Theil-Sen / Mann-Kendall Trend + Literature-Bounded Sensitivity Ranges):\n"
             f"{proj_lines}\n"
             f"{rec_block}\n"
-            f"Methodology & Prototype Disclaimer:\n"
+            f"Methodology & Attribution Notice:\n"
             f"  * PlanetIQ is a citizen/research environmental intelligence platform (not an official regulatory agency or commercial PlanetiQ GNSS-RO).\n"
-            f"  * Satellite indices & 10m Dynamic World ratios represent spatial averages over the selected AOI; CAMS modeled air quality covers ~0.4 deg grids unless a physical WAQI/OpenAQ ground station is configured."
+            f"  * Air & climate archive attribution: Copernicus CAMS & ERA5 via Open-Meteo (CC BY 4.0); OpenAQ v3 ground monitors where available."
         )

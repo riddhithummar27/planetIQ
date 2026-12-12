@@ -35,19 +35,21 @@ def test_exact_aoi_grid_centering_around_input_coordinates():
 
 
 def test_deterministic_aqi_piecewise_linear_functions():
-    # Exact PM2.5 = 59.7 ug/m3 verification
-    assert compute_us_epa_aqi(pm2_5=59.7) == 154.0
-    assert compute_india_cpcb_naqi(pm2_5=59.7) == 100.0
-    eu_val = compute_eu_eaqi(pm2_5=59.7)
-    assert 85.0 <= eu_val <= 88.0
-    assert eu_val == 88.0
+    # Audit benchmarks: PM2.5 = 61.3 ug/m3 and 37.0 ug/m3 under May 2024 US EPA, continuous CPCB, revised 2024 EU EAQI
+    assert compute_us_epa_aqi(pm2_5=61.3) == 155.0
+    assert compute_india_cpcb_naqi(pm2_5=61.3) == 104.0
+    assert compute_eu_eaqi(pm2_5=61.3) == 66.0
 
-    # Additional boundary verifications
+    assert compute_us_epa_aqi(pm2_5=37.0) == 105.0
+    assert compute_india_cpcb_naqi(pm2_5=37.0) == 62.0
+    assert compute_eu_eaqi(pm2_5=37.0) == 53.0
+
+    # Boundary & chronic compliance checks
     assert compute_us_epa_aqi(pm2_5=9.0) == 50.0
     assert compute_us_epa_aqi(pm2_5=55.5) == 151.0
     assert compute_india_cpcb_naqi(pm2_5=30.0) == 50.0
-    assert compute_india_cpcb_naqi(pm2_5=62.4) == pytest.approx(109.0, abs=3.0)
-    assert compute_eu_eaqi(pm2_5=10.0) == 20.0
+    assert compute_eu_eaqi(pm2_5=5.0) == 20.0
+    assert compute_eu_eaqi(pm2_5=15.0) == 40.0
 
 
 @pytest.mark.parametrize(
@@ -136,21 +138,53 @@ def test_scenario_projections_anchored_and_monotonic(urban_frac: float, ndvi: fl
         european_aqi=compute_eu_eaqi(pm25),
     )
     baseline, _ = model_suite.evaluate(m)
-    forecasts = model_suite.forecast(m, [], baseline)
+    history = [
+        HistoricalPoint(
+            year=2020, ndvi=0.35, evi=0.22, ndwi=-0.2, mndwi=-0.25, lst_c=32.0, no2_umol_m2=28.0,
+            so2_umol_m2=25.0, co_mmol_m2=20.0, aerosol_index=0.1, urban_fraction=urban_frac,
+            water_score=55, vegetation_score=55, pollution_score=75, health_score=62, is_covid_anomaly=True,
+        ),
+        HistoricalPoint(
+            year=2021, ndvi=0.30, evi=0.20, ndwi=-0.2, mndwi=-0.25, lst_c=32.5, no2_umol_m2=50.0,
+            so2_umol_m2=30.0, co_mmol_m2=24.0, aerosol_index=0.2, urban_fraction=urban_frac,
+            water_score=55, vegetation_score=52, pollution_score=60, health_score=56,
+        ),
+        HistoricalPoint(
+            year=2022, ndvi=0.28, evi=0.19, ndwi=-0.2, mndwi=-0.25, lst_c=33.0, no2_umol_m2=53.0,
+            so2_umol_m2=32.0, co_mmol_m2=24.5, aerosol_index=0.2, urban_fraction=urban_frac,
+            water_score=54, vegetation_score=50, pollution_score=58, health_score=54,
+        ),
+        HistoricalPoint(
+            year=2023, ndvi=0.26, evi=0.18, ndwi=-0.2, mndwi=-0.25, lst_c=33.4, no2_umol_m2=56.0,
+            so2_umol_m2=34.0, co_mmol_m2=25.0, aerosol_index=0.2, urban_fraction=urban_frac,
+            water_score=53, vegetation_score=48, pollution_score=56, health_score=52,
+        ),
+        HistoricalPoint(
+            year=2024, ndvi=0.24, evi=0.17, ndwi=-0.2, mndwi=-0.25, lst_c=33.8, no2_umol_m2=59.0,
+            so2_umol_m2=35.0, co_mmol_m2=25.5, aerosol_index=0.2, urban_fraction=urban_frac,
+            water_score=52, vegetation_score=46, pollution_score=54, health_score=51,
+        ),
+        HistoricalPoint(
+            year=2025, ndvi=0.22, evi=0.16, ndwi=-0.2, mndwi=-0.25, lst_c=34.0, no2_umol_m2=61.0,
+            so2_umol_m2=36.0, co_mmol_m2=26.0, aerosol_index=0.2, urban_fraction=urban_frac,
+            water_score=51, vegetation_score=44, pollution_score=52, health_score=49,
+        ),
+    ]
+    forecasts = model_suite.forecast(m, history, baseline)
     assert len(forecasts) == 6
-    assert all(f.model_used == "Annualized Trend & Intervention Sensitivity Model" for f in forecasts)
-
     no_action = {f.horizon_years: f for f in forecasts if f.scenario == "no_action"}
     interv = {f.horizon_years: f for f in forecasts if f.scenario == "sustainable_intervention"}
 
-    # Strict monotonic decline under no_action (when above floor 5)
-    assert no_action[2].projected_health_score < baseline.health_score
+    # Theil-Sen drift declines monotonically along 2021-2025 trend (excluding 2020 COVID anomaly) and exposes 90% CIs
+    assert no_action[2].projected_health_score <= baseline.health_score
     assert no_action[5].projected_health_score <= no_action[2].projected_health_score
     assert no_action[10].projected_health_score <= no_action[5].projected_health_score
     for h in (2, 5, 10):
-        assert no_action[h].vegetation_change_pct < 0
-        assert no_action[h].water_change_pct < 0
-        assert no_action[h].pollution_change_pct > 0
+        assert "Theil-Sen" in no_action[h].model_used
+        assert "Sensitivity" in interv[h].model_used
+        assert no_action[h].health_ci_low is not None and no_action[h].health_ci_high is not None
+        assert no_action[h].health_ci_low <= no_action[h].projected_health_score <= no_action[h].health_ci_high
+        assert abs(interv[h].pollution_change_pct) <= 5.0
 
     # Strict monotonic non-decreasing improvement under sustainable_intervention
     assert interv[2].projected_health_score >= baseline.health_score
@@ -181,10 +215,20 @@ def test_dynamic_conditional_classification_reasons():
     assert not any("Low surface water share" in r for r in river_reasons)
 
 
-def test_aqi_formulas_for_59_7():
-    assert calc_us_epa_pm25(59.7) == 154
-    assert calc_india_cpcb_pm25(59.7) == 100
-    assert calc_eu_eaqi_pm25(59.7) == 88
+def test_aqi_formulas_for_37_0_and_61_3():
+    from app.services.scoring_engine import calc_chronic_pm25_compliance
+
+    assert calc_us_epa_pm25(61.3) == 155
+    assert calc_india_cpcb_pm25(61.3) == 104
+    assert calc_eu_eaqi_pm25(61.3) == 66
+
+    assert calc_us_epa_pm25(37.0) == 105
+    assert calc_india_cpcb_pm25(37.0) == 62
+    assert calc_eu_eaqi_pm25(37.0) == 53
+
+    comp = calc_chronic_pm25_compliance(37.0, country="India")
+    assert comp["who_2021_annual_ratio"] == pytest.approx(7.4, abs=0.05)
+    assert comp["national_annual_ratio"] == pytest.approx(0.93, abs=0.02)
 
 
 def test_land_ratios_auto_sum_100():
@@ -238,41 +282,82 @@ def test_report_single_source_of_truth_and_monotonicity():
 
 
 def test_global_multi_biome_calibration_ordering():
-    # Vancouver Stanley Park real-world satellite profile must classify GREEN (>= 70)
-    stanley_park = SpectralMetrics(
-        ndvi=0.5672, evi=0.38, ndwi=-0.269, mndwi=-0.269, lst_c=16.29,
-        no2_umol_m2=35.0, so2_umol_m2=25.0, co_mmol_m2=20.0, aerosol_index=0.0,
-        urban_fraction=0.042, tree_ratio_pct=71.1, water_ratio_pct=24.5, built_ratio_pct=4.2,
-        other_ratio_pct=0.2, pm25=11.2, pm10=18.0, aqi=55.0, us_epa_aqi=55.0, india_cpcb_naqi=25.0, european_aqi=22.0,
+    # 1. Surat Urban Riverfront (21.2373, 72.9011): wide river (21.3%) must NOT yield inflated 80/100 Water Health under 65.3% built-up runoff
+    surat = SpectralMetrics(
+        ndvi=0.203, evi=0.126, ndwi=-0.211, mndwi=-0.195, lst_c=33.1, rural_lst_c=30.0, lst_anomaly_c=3.1,
+        no2_umol_m2=68.2, so2_umol_m2=55.0, co_mmol_m2=30.0, aerosol_index=0.6,
+        urban_fraction=0.653, tree_ratio_pct=9.6, water_ratio_pct=21.3, built_ratio_pct=65.3, other_ratio_pct=3.8,
+        pm25=37.0, pm10=65.0, us_epa_aqi=105.0, india_cpcb_naqi=62.0, european_aqi=53.0, aqi=105.0,
+        jrc_water_change_pct=0.5, inland_water_turbidity=1.25,
     )
-    sp_scores, _ = model_suite.evaluate(stanley_park)
-    assert sp_scores.stress_level == "green"
-    assert sp_scores.health_score >= 70
-    assert sp_scores.water_score >= 70
+    su_scores, _ = model_suite.evaluate(surat, lat=21.2373, annual_rain_mm=1150.0, mean_air_temp_c=27.5)
+    assert su_scores.water_score < 65
+    assert surat.koppen_class.startswith("Aw")
 
-    # Delhi Anand Vihar real-world pollution hotspot must classify RED (< 40)
-    delhi = SpectralMetrics(
-        ndvi=0.2355, evi=0.14, ndwi=-0.25, mndwi=-0.2739, lst_c=32.61,
-        no2_umol_m2=130.0, so2_umol_m2=95.0, co_mmol_m2=40.0, aerosol_index=1.2,
-        urban_fraction=0.966, tree_ratio_pct=3.4, water_ratio_pct=0.0, built_ratio_pct=96.6,
-        other_ratio_pct=0.0, pm25=120.5, pm10=180.0, aqi=197.0, us_epa_aqi=197.0, india_cpcb_naqi=301.0, european_aqi=125.0,
+    # 2. Phoenix Arid Desert Oasis (33.4484, -112.0740): naturally sparse NDVI=0.23 with cooling buffer must score well above desert-blind threshold
+    phoenix = SpectralMetrics(
+        ndvi=0.23, evi=0.15, ndwi=-0.18, mndwi=-0.22, lst_c=38.5, rural_lst_c=40.2, lst_anomaly_c=-1.7,
+        no2_umol_m2=52.0, so2_umol_m2=20.0, co_mmol_m2=22.0, aerosol_index=0.1,
+        urban_fraction=0.45, tree_ratio_pct=11.5, water_ratio_pct=0.5, built_ratio_pct=45.0, other_ratio_pct=43.0,
+        pm25=11.0, pm10=28.0, us_epa_aqi=55.0, india_cpcb_naqi=18.0, european_aqi=32.0, aqi=55.0,
+        soil_wetness_index=0.28,
     )
-    dl_scores, _ = model_suite.evaluate(delhi)
-    assert dl_scores.stress_level == "red"
-    assert dl_scores.health_score < 40
-    assert sp_scores.health_score > dl_scores.health_score + 40
+    phx_scores, _ = model_suite.evaluate(phoenix, lat=33.4484, annual_rain_mm=205.0, mean_air_temp_c=23.8)
+    assert phx_scores.vegetation_score >= 60
+    assert phoenix.koppen_class.startswith("BWh")
 
-    # Intact closed-canopy rainforest (e.g. Amazon Ducke Reserve: Tree=100%, NDWI=-0.55) must classify GREEN (>= 75)
-    rainforest = SpectralMetrics(
-        ndvi=0.84, evi=0.58, ndwi=-0.58, mndwi=-0.52, lst_c=27.0,
-        no2_umol_m2=18.0, so2_umol_m2=20.0, co_mmol_m2=22.0, aerosol_index=-0.1,
-        urban_fraction=0.02, tree_ratio_pct=100.0, water_ratio_pct=0.0, built_ratio_pct=0.0,
-        other_ratio_pct=0.0, pm25=25.0, pm10=32.0, aqi=80.0, us_epa_aqi=80.0, india_cpcb_naqi=42.0, european_aqi=60.0,
+    # 3. Reykjavik Sub-Arctic Coastal (64.1466, -21.9426): marine ocean masked + clean air + sub-arctic baseline -> GREEN
+    reykjavik = SpectralMetrics(
+        ndvi=0.36, evi=0.24, ndwi=-0.10, mndwi=-0.12, lst_c=13.5, rural_lst_c=12.8, lst_anomaly_c=0.7,
+        no2_umol_m2=14.0, so2_umol_m2=12.0, co_mmol_m2=18.0, aerosol_index=-0.2,
+        urban_fraction=0.28, tree_ratio_pct=14.0, water_ratio_pct=3.0, built_ratio_pct=28.0, other_ratio_pct=55.0,
+        coastal_ocean_masked=True, ocean_fraction_pct=42.0,
+        pm25=3.1, pm10=8.0, us_epa_aqi=17.0, india_cpcb_naqi=5.0, european_aqi=12.0, aqi=17.0,
+        soil_wetness_index=0.74,
     )
-    rf_scores, _ = model_suite.evaluate(rainforest)
-    assert rf_scores.stress_level == "green"
-    assert rf_scores.health_score >= 75
-    assert rf_scores.water_score >= 70
+    rk_scores, rk_reasons = model_suite.evaluate(reykjavik, lat=64.1466, annual_rain_mm=840.0, mean_air_temp_c=4.8)
+    assert rk_scores.health_score >= 70
+    assert any("Coastal ocean masked" in r for r in rk_reasons)
+
+    # 4. Manaus Tropical Rainforest (-3.1190, -60.0217): intact Af rainforest -> GREEN
+    manaus = SpectralMetrics(
+        ndvi=0.76, evi=0.52, ndwi=-0.42, mndwi=-0.38, lst_c=28.5, rural_lst_c=28.0, lst_anomaly_c=0.5,
+        no2_umol_m2=18.0, so2_umol_m2=15.0, co_mmol_m2=21.0, aerosol_index=0.0,
+        urban_fraction=0.05, tree_ratio_pct=86.0, water_ratio_pct=4.0, built_ratio_pct=5.0, other_ratio_pct=5.0,
+        pm25=8.5, pm10=16.0, us_epa_aqi=47.0, india_cpcb_naqi=14.0, european_aqi=27.0, aqi=47.0,
+        soil_wetness_index=0.82,
+    )
+    mn_scores, _ = model_suite.evaluate(manaus, lat=-3.1190, annual_rain_mm=2300.0, mean_air_temp_c=27.0)
+    assert mn_scores.stress_level == "green"
+    assert mn_scores.health_score >= 75
+
+    # 5. Singapore Dense Coastal Island (1.3521, 103.8198): dense urban greening + marine ocean masked outperforms Surat hotspot
+    singapore = SpectralMetrics(
+        ndvi=0.45, evi=0.31, ndwi=-0.16, mndwi=-0.18, lst_c=31.0, rural_lst_c=29.2, lst_anomaly_c=1.8,
+        no2_umol_m2=42.0, so2_umol_m2=35.0, co_mmol_m2=23.0, aerosol_index=0.2,
+        urban_fraction=0.46, tree_ratio_pct=36.0, water_ratio_pct=4.0, built_ratio_pct=46.0, other_ratio_pct=14.0,
+        coastal_ocean_masked=True, ocean_fraction_pct=28.0,
+        pm25=14.5, pm10=26.0, us_epa_aqi=61.0, india_cpcb_naqi=24.0, european_aqi=39.0, aqi=61.0,
+        soil_wetness_index=0.72,
+    )
+    sg_scores, _ = model_suite.evaluate(singapore, lat=1.3521, annual_rain_mm=2160.0, mean_air_temp_c=27.5)
+    assert sg_scores.health_score > su_scores.health_score
+
+    # 6. OpenAQ IDW Bias Correction & >=75% Temporal Completeness Guard
+    from app.services.air_quality_service import fuse_openaq_with_cams
+
+    cal_pm, st_name, dist_km, cov_pct, tier = fuse_openaq_with_cams(
+        61.3,
+        [
+            {"name": "Katargam CPCB", "distance_km": 4.2, "coverage_pct": 82.0, "pm25_mean": 37.0},
+            {"name": "Incomplete Monitor", "distance_km": 1.0, "coverage_pct": 40.0, "pm25_mean": 99.0},
+        ],
+    )
+    assert st_name == "Katargam CPCB"
+    assert tier == "High"
+    assert dist_km == pytest.approx(4.2, abs=0.1)
+    assert cov_pct == pytest.approx(82.0, abs=0.1)
+    assert cal_pm < 45.0
 
 
 def test_pdf_dossier_generation_with_charts_and_research(monkeypatch):

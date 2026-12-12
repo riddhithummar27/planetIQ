@@ -1,12 +1,19 @@
 """Free Air Quality (Open-Meteo CAMS, optional WAQI/OpenAQ stations, US EPA AQI & India CPCB NAQI) & Climate Archive."""
+from datetime import date, datetime, timezone
 import math
+import time
 import httpx
 from pydantic import BaseModel
 from app.config import settings
+from app.services.scoring_engine import calc_chronic_pm25_compliance
 
 OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 NASA_POWER_DAILY_URL = "https://power.larc.nasa.gov/api/temporal/daily/point"
+OPENAQ_LOCATIONS_URL = "https://api.openaq.org/v3/locations"
+
+_AQ_CACHE: dict[str, tuple[float, "GroundAirQuality"]] = {}
+_AQ_CACHE_TTL_SEC = 1800.0
 
 
 def _piecewise_aqi(val: float, breakpoints: list[tuple[float, float, int, int]]) -> float:
@@ -73,47 +80,47 @@ def compute_india_cpcb_naqi(
     so2_ugm3: float = 0.0,
     co_ugm3: float = 0.0,
 ) -> float:
-    """Compute official India CPCB National Air Quality Index (NAQI, 0-500) from pollutant concentrations."""
+    """Compute official India CPCB National Air Quality Index (NAQI, 0-500) via continuous interpolation."""
     pm25_bp = [
         (0.0, 30.0, 0, 50),
-        (30.0, 60.0, 51, 100),
-        (60.0, 90.0, 101, 200),
-        (90.0, 120.0, 201, 300),
-        (120.0, 250.0, 301, 400),
-        (250.0, 380.0, 401, 500),
+        (30.0, 60.0, 50, 100),
+        (60.0, 90.0, 100, 200),
+        (90.0, 120.0, 200, 300),
+        (120.0, 250.0, 300, 400),
+        (250.0, 380.0, 400, 500),
     ]
     pm10_bp = [
         (0.0, 50.0, 0, 50),
-        (50.0, 100.0, 51, 100),
-        (100.0, 250.0, 101, 200),
-        (250.0, 350.0, 201, 300),
-        (350.0, 430.0, 301, 400),
-        (430.0, 510.0, 401, 500),
+        (50.0, 100.0, 50, 100),
+        (100.0, 250.0, 100, 200),
+        (250.0, 350.0, 200, 300),
+        (350.0, 430.0, 300, 400),
+        (430.0, 510.0, 400, 500),
     ]
     no2_bp = [
         (0.0, 40.0, 0, 50),
-        (40.0, 80.0, 51, 100),
-        (80.0, 180.0, 101, 200),
-        (180.0, 280.0, 201, 300),
-        (280.0, 400.0, 301, 400),
-        (400.0, 520.0, 401, 500),
+        (40.0, 80.0, 50, 100),
+        (80.0, 180.0, 100, 200),
+        (180.0, 280.0, 200, 300),
+        (280.0, 400.0, 300, 400),
+        (400.0, 520.0, 400, 500),
     ]
     so2_bp = [
         (0.0, 40.0, 0, 50),
-        (40.0, 80.0, 51, 100),
-        (80.0, 380.0, 101, 200),
-        (380.0, 800.0, 201, 300),
-        (800.0, 1600.0, 301, 400),
-        (1600.0, 2400.0, 401, 500),
+        (40.0, 80.0, 50, 100),
+        (80.0, 380.0, 100, 200),
+        (380.0, 800.0, 200, 300),
+        (800.0, 1600.0, 300, 400),
+        (1600.0, 2400.0, 400, 500),
     ]
     co_mgm3 = max(0.0, co_ugm3 / 1000.0)
     co_bp = [
         (0.0, 1.0, 0, 50),
-        (1.0, 2.0, 51, 100),
-        (2.0, 10.0, 101, 200),
-        (10.0, 17.0, 201, 300),
-        (17.0, 34.0, 301, 400),
-        (34.0, 51.0, 401, 500),
+        (1.0, 2.0, 50, 100),
+        (2.0, 10.0, 100, 200),
+        (10.0, 17.0, 200, 300),
+        (17.0, 34.0, 300, 400),
+        (34.0, 51.0, 400, 500),
     ]
     sub_indices = [
         _piecewise_aqi(pm2_5, pm25_bp),
@@ -131,22 +138,22 @@ def compute_eu_eaqi(
     no2_ugm3: float = 0.0,
     so2_ugm3: float = 0.0,
 ) -> float:
-    """Compute official European Air Quality Index (EU EAQI 0-100+) using EEA pollutant bands."""
+    """Compute Revised 2024 European Air Quality Index (EU EAQI) using WHO 2021-aligned EEA bands."""
     pm25_bp = [
-        (0.0, 10.0, 0, 20),
-        (10.0, 20.0, 20, 40),
-        (20.0, 25.0, 40, 60),
-        (25.0, 50.0, 60, 80),
-        (50.0, 75.0, 80, 100),
-        (75.0, 800.0, 100, 500),
+        (0.0, 5.0, 0, 20),
+        (5.0, 15.0, 20, 40),
+        (15.0, 50.0, 40, 60),
+        (50.0, 90.0, 60, 80),
+        (90.0, 140.0, 80, 100),
+        (140.0, 800.0, 100, 500),
     ]
     pm10_bp = [
-        (0.0, 20.0, 0, 20),
-        (20.0, 40.0, 20, 40),
-        (40.0, 50.0, 40, 60),
-        (50.0, 100.0, 60, 80),
-        (100.0, 150.0, 80, 100),
-        (150.0, 1200.0, 100, 500),
+        (0.0, 15.0, 0, 20),
+        (15.0, 45.0, 20, 40),
+        (45.0, 120.0, 40, 60),
+        (120.0, 195.0, 60, 80),
+        (195.0, 270.0, 80, 100),
+        (270.0, 1200.0, 100, 500),
     ]
     no2_bp = [
         (0.0, 40.0, 0, 20),
@@ -188,7 +195,7 @@ def _epa_category(us_aqi: float) -> str:
 
 
 class GroundAirQuality(BaseModel):
-    """30-day representative or physical-station ground-level air quality observations."""
+    """Full-year or ground-calibrated surface air quality observations + provenance metadata."""
 
     pm2_5: float = 18.0
     pm10: float = 30.0
@@ -196,12 +203,132 @@ class GroundAirQuality(BaseModel):
     us_epa_aqi: float = 65.0
     india_cpcb_naqi: float = 40.0
     aqi_category: str = "Moderate (US EPA)"
+    aqi_basis: str = "24h-equivalent from full-year mean"
     nitrogen_dioxide: float = 20.0
     sulphur_dioxide: float = 8.0
     carbon_monoxide: float = 300.0
     observed_time: str = ""
-    averaging_period: str = "30-day Copernicus CAMS hourly mean"
-    source_label: str = "Open-Meteo Copernicus CAMS"
+    averaging_period: str = "Full calendar-year Copernicus CAMS hourly mean"
+    source_label: str = "Open-Meteo Copernicus CAMS (CC BY 4.0)"
+    cams_domain: str = "cams_global"
+    cams_resolution_km: float = 45.0
+    cams_snapped_lat: float | None = None
+    cams_snapped_lon: float | None = None
+    openaq_station_name: str = ""
+    openaq_distance_km: float | None = None
+    openaq_coverage_pct: float | None = None
+    openaq_status: str = "Not queried"
+    aq_confidence_tier: str = "Low"
+    who_2021_annual_ratio: float = 0.0
+    national_annual_limit_ug_m3: float = 10.0
+    national_annual_limit_label: str = "WHO Interim Target-4 (10 µg/m³)"
+    national_annual_ratio: float = 0.0
+    attribution: str = "Copernicus CAMS via Open-Meteo (CC BY 4.0); OpenAQ v3 where available"
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _infer_cams_domain(lat: float, lon: float) -> tuple[str, float]:
+    """Identify whether Open-Meteo routes coordinates to CAMS Europe (0.1 deg) or CAMS Global (0.4 deg)."""
+    if 30.0 <= lat <= 72.0 and -25.0 <= lon <= 45.0:
+        return "cams_europe", 11.0
+    return "cams_global", 45.0
+
+
+def fuse_openaq_with_cams(
+    cams_pm25: float,
+    stations: list[dict],
+) -> tuple[float, str, float | None, float | None, str]:
+    """
+    Apply distance-weighted bias correction (STARQ-style) to CAMS prior using verified
+    ground stations meeting >= 75% temporal completeness.
+    Returns: (calibrated_pm25, nearest_station_name, nearest_dist_km, coverage_pct, confidence_tier)
+    """
+    valid = [s for s in stations if float(s.get("coverage_pct") or 0.0) >= 75.0 and float(s.get("pm25_mean") or -1.0) >= 0.0]
+    if not valid:
+        return round(cams_pm25, 2), "", None, None, "Low"
+
+    valid.sort(key=lambda s: float(s.get("distance_km") or 999.0))
+    nearest = valid[0]
+    nearest_dist = round(float(nearest.get("distance_km") or 0.0), 2)
+    nearest_name = str(nearest.get("name") or "OpenAQ Station")
+    nearest_cov = round(float(nearest.get("coverage_pct") or 0.0), 1)
+
+    weights = [1.0 / (float(s["distance_km"]) + 1.0) for s in valid]
+    station_idw = sum(w * float(s["pm25_mean"]) for w, s in zip(weights, valid)) / max(1e-9, sum(weights))
+    # Distance-decayed CAMS fusion: within 5 km almost full station weight; blends toward CAMS toward 35 km
+    alpha = max(0.35, min(0.92, math.exp(-nearest_dist / 25.0)))
+    calibrated = alpha * station_idw + (1.0 - alpha) * cams_pm25
+    tier = "High" if nearest_dist <= 15.0 else "Medium"
+    return round(calibrated, 2), nearest_name, nearest_dist, nearest_cov, tier
+
+
+async def _fetch_openaq_stations(lat: float, lon: float, start_iso: str, end_iso: str, expected_days: int) -> tuple[list[dict], str]:
+    """Query OpenAQ v3 nearby PM2.5 stations and verify >=75% daily temporal completeness."""
+    if not settings.openaq_api_key.strip():
+        return [], "OPENAQ_API_KEY not configured (using CAMS prior)"
+    headers = {"X-API-Key": settings.openaq_api_key.strip(), "User-Agent": "PlanetIQ/2.0"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            resp = await client.get(
+                OPENAQ_LOCATIONS_URL,
+                params={"coordinates": f"{lat:.5f},{lon:.5f}", "radius": 25000, "parameters_id": 2, "limit": 5},
+            )
+            if resp.status_code == 401:
+                return [], "OpenAQ API key unauthorized (401)"
+            if resp.status_code != 200:
+                return [], f"OpenAQ HTTP {resp.status_code}"
+            locs = resp.json().get("results") or []
+            stations: list[dict] = []
+            for loc in locs[:4]:
+                coords = loc.get("coordinates") or {}
+                slat = coords.get("latitude")
+                slon = coords.get("longitude")
+                if slat is None or slon is None:
+                    continue
+                dist_km = _haversine_km(lat, lon, float(slat), float(slon))
+                if dist_km > 35.0:
+                    continue
+                pm25_sensor = next(
+                    (s for s in (loc.get("sensors") or []) if ((s.get("parameter") or {}).get("name") == "pm25")),
+                    None,
+                )
+                if not pm25_sensor:
+                    continue
+                sid = pm25_sensor.get("id")
+                d_resp = await client.get(
+                    f"https://api.openaq.org/v3/sensors/{sid}/days",
+                    params={"datetime_from": start_iso, "datetime_to": end_iso, "limit": 366},
+                )
+                if d_resp.status_code != 200:
+                    continue
+                days = d_resp.json().get("results") or []
+                vals = [float((d.get("summary") or {}).get("avg") or d.get("value")) for d in days if ((d.get("summary") or {}).get("avg") is not None or d.get("value") is not None)]
+                if not vals:
+                    continue
+                cov_pct = min(100.0, (len(vals) / max(1, expected_days)) * 100.0)
+                stations.append({
+                    "name": str(loc.get("name") or f"OpenAQ #{loc.get('id')}"),
+                    "distance_km": dist_km,
+                    "coverage_pct": cov_pct,
+                    "pm25_mean": sum(vals) / len(vals),
+                })
+            if not stations:
+                return [], "No OpenAQ PM2.5 monitors within 35 km"
+            qualified = [s for s in stations if s["coverage_pct"] >= 75.0]
+            if not qualified:
+                best = max(stations, key=lambda s: s["coverage_pct"])
+                return stations, f"Nearest OpenAQ '{best['name']}' has {best['coverage_pct']:.0f}% coverage (<75% required)"
+            return stations, f"Calibrated against {len(qualified)} OpenAQ monitor(s) >=75% coverage"
+    except Exception as exc:  # noqa: BLE001
+        return [], f"OpenAQ lookup unavailable ({exc.__class__.__name__})"
 
 
 async def _fetch_waqi_station(lat: float, lon: float) -> dict | None:
@@ -222,76 +349,129 @@ async def _fetch_waqi_station(lat: float, lon: float) -> dict | None:
         return None
 
 
-async def fetch_ground_air_quality(lat: float, lon: float) -> GroundAirQuality:
+async def fetch_ground_air_quality(
+    lat: float,
+    lon: float,
+    target_year: int = 2025,
+    country: str = "",
+) -> GroundAirQuality:
     """
-    Fetch Copernicus CAMS 30-day hourly pollutant concentrations (and optional WAQI ground station),
-    computing exact US EPA AQI (0-500), India CPCB NAQI (0-500), and preserving EU EAQI.
+    Fetch full-year Copernicus CAMS pollutant series (avoiding winter rolling bias), fuse with verified
+    OpenAQ v3 ground stations meeting >=75% completeness, log exact CAMS grid domain/coords, and compute
+    May 2024 US EPA, continuous India CPCB, Revised 2024 EU EAQI (24h-equivalent), and chronic WHO ratios.
     """
+    cache_key = f"{round(lat, 3)}|{round(lon, 3)}|{target_year}|{country.lower()}"
+    now_mono = time.monotonic()
+    cached = _AQ_CACHE.get(cache_key)
+    if cached and (now_mono - cached[0]) < _AQ_CACHE_TTL_SEC:
+        return cached[1]
+
+    today = datetime.now(timezone.utc).date()
+    arch_year = min(target_year, today.year)
+    start_dt = date(arch_year, 1, 1)
+    end_dt = min(date(arch_year, 12, 31), today)
+    if (end_dt - start_dt).days < 60:
+        arch_year = max(2023, today.year - 1)
+        start_dt = date(arch_year, 1, 1)
+        end_dt = date(arch_year, 12, 31)
+
+    expected_days = max(1, (end_dt - start_dt).days + 1)
+    cams_domain, cams_res_km = _infer_cams_domain(lat, lon)
     params = {
         "latitude": lat,
         "longitude": lon,
-        "current": "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,european_aqi",
-        "hourly": "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,european_aqi",
-        "past_days": 30,
-        "forecast_days": 1,
+        "hourly": "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide",
+        "start_date": start_dt.isoformat(),
+        "end_date": end_dt.isoformat(),
+        "domains": cams_domain if cams_domain == "cams_europe" else "auto",
     }
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=16.0) as client:
             resp = await client.get(OPEN_METEO_AQ_URL, params=params)
+            if resp.status_code != 200 and params["domains"] != "auto":
+                params["domains"] = "auto"
+                resp = await client.get(OPEN_METEO_AQ_URL, params=params)
             resp.raise_for_status()
             payload = resp.json()
-            cur = payload.get("current") or {}
-            hourly = payload.get("hourly") or {}
 
-        def _mean_or_cur(field: str, default: float) -> float:
+        snapped_lat = float(payload.get("latitude")) if payload.get("latitude") is not None else None
+        snapped_lon = float(payload.get("longitude")) if payload.get("longitude") is not None else None
+        hourly = payload.get("hourly") or {}
+
+        def _mean(field: str, default: float) -> float:
             vals = [float(v) for v in (hourly.get(field) or []) if v is not None]
-            if vals:
-                return round(sum(vals) / len(vals), 2)
-            cur_v = cur.get(field)
-            return float(cur_v) if cur_v is not None else default
+            return round(sum(vals) / len(vals), 2) if vals else default
 
-        pm25 = _mean_or_cur("pm2_5", 18.0)
-        pm10 = _mean_or_cur("pm10", 30.0)
-        no2 = _mean_or_cur("nitrogen_dioxide", 20.0)
-        so2 = _mean_or_cur("sulphur_dioxide", 8.0)
-        co = _mean_or_cur("carbon_monoxide", 300.0)
-        eu_aqi = compute_eu_eaqi(pm25, pm10, no2, so2)
-        source_label = "Open-Meteo Copernicus CAMS (0.4 deg model)"
-        avg_period = "30-day Copernicus CAMS hourly mean"
-        obs_time = str(cur.get("time") or "")
+        cams_pm25 = _mean("pm2_5", 18.0)
+        pm10 = _mean("pm10", 30.0)
+        no2 = _mean("nitrogen_dioxide", 20.0)
+        so2 = _mean("sulphur_dioxide", 8.0)
+        co = _mean("carbon_monoxide", 300.0)
+        pm25 = cams_pm25
+
+        stations, openaq_status = await _fetch_openaq_stations(
+            lat, lon, f"{start_dt.isoformat()}T00:00:00Z", f"{end_dt.isoformat()}T23:59:59Z", expected_days
+        )
+        cal_pm25, st_name, st_dist, st_cov, tier = fuse_openaq_with_cams(cams_pm25, stations)
+        if st_name:
+            pm25 = cal_pm25
+            source_label = f"OpenAQ ({st_name}, {st_dist} km) + Copernicus CAMS ({cams_domain})"
+        elif cams_domain == "cams_europe":
+            tier = "Medium"
+            source_label = f"Open-Meteo Copernicus CAMS Europe (0.1° / 11 km) · CC BY 4.0"
+        else:
+            source_label = f"Open-Meteo Copernicus CAMS Global (0.4° / 45 km) · CC BY 4.0"
+
+        avg_period = f"Full-year {arch_year} calendar mean ({start_dt.isoformat()} to {end_dt.isoformat()})"
+        obs_time = end_dt.isoformat()
 
         waqi = await _fetch_waqi_station(lat, lon)
-        if waqi:
-            iaqi = waqi.get("iaqi") or {}
+        if waqi and not st_name:
             station_name = str((waqi.get("city") or {}).get("name") or "WAQI Ground Station")
-            source_label = f"WAQI Ground Station ({station_name}) + CAMS"
-            avg_period = "Latest station reading + 30-day CAMS background"
-            obs_time = str((waqi.get("time") or {}).get("iso") or obs_time)
-            # Keep physical CAMS ug/m3 for PM2.5 unless WAQI raw metrics exist; WAQI exposes AQI subindices in iaqi
-            if isinstance(iaqi.get("pm25"), dict) and iaqi["pm25"].get("v") is not None:
-                us_epa = float(iaqi["pm25"]["v"])
-            else:
-                us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
-        else:
-            us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
+            source_label = f"WAQI Ground Snapshot ({station_name}) + Full-Year CAMS ({cams_domain})"
+            tier = "Medium"
 
+        us_epa = compute_us_epa_aqi(pm25, pm10, no2, so2, co)
         cpcb_naqi = compute_india_cpcb_naqi(pm25, pm10, no2, so2, co)
-        return GroundAirQuality(
+        eu_aqi = compute_eu_eaqi(pm25, pm10, no2, so2)
+        chronic = calc_chronic_pm25_compliance(pm25, country=country)
+
+        result = GroundAirQuality(
             pm2_5=pm25,
             pm10=pm10,
             european_aqi=eu_aqi,
             us_epa_aqi=us_epa,
             india_cpcb_naqi=cpcb_naqi,
             aqi_category=_epa_category(us_epa),
+            aqi_basis=f"24h-equivalent computed from {arch_year} annual mean",
             nitrogen_dioxide=no2,
             sulphur_dioxide=so2,
             carbon_monoxide=co,
             observed_time=obs_time,
             averaging_period=avg_period,
             source_label=source_label,
+            cams_domain=cams_domain,
+            cams_resolution_km=cams_res_km,
+            cams_snapped_lat=snapped_lat,
+            cams_snapped_lon=snapped_lon,
+            openaq_station_name=st_name,
+            openaq_distance_km=st_dist,
+            openaq_coverage_pct=st_cov,
+            openaq_status=openaq_status,
+            aq_confidence_tier=tier,
+            who_2021_annual_ratio=float(chronic["who_2021_annual_ratio"]),
+            national_annual_limit_ug_m3=float(chronic["national_annual_limit_ug_m3"]),
+            national_annual_limit_label=str(chronic["national_annual_limit_label"]),
+            national_annual_ratio=float(chronic["national_annual_ratio"]),
         )
+        _AQ_CACHE[cache_key] = (now_mono, result)
+        return result
     except Exception:  # noqa: BLE001
-        return GroundAirQuality(averaging_period="Fallback (Open-Meteo CAMS unreachable)")
+        return GroundAirQuality(
+            averaging_period="Fallback (Open-Meteo CAMS unreachable)",
+            aq_confidence_tier="Low",
+            openaq_status="Unavailable",
+        )
 
 
 def _extraterrestrial_radiation_mm_day(lat_deg: float, day_of_year: int) -> float:

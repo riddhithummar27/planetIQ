@@ -369,9 +369,9 @@ def _render_history_chart(report: PlanetIQReportData) -> io.BytesIO:
     for x, y in zip(years, healths):
         ax.text(x, y + 3.2, str(y), ha="center", fontsize=7.0, fontweight="bold", color="#0f172a")
     ax.set_ylim(0, 108)
-    ax.set_title("Overall Health Score", fontsize=8.4, fontweight="bold", color="#0f172a")
+    ax.set_title("Consistent Sat. Health Score", fontsize=8.3, fontweight="bold", color="#0f172a")
     ax.set_xticks(years)
-    ax.tick_params(labelsize=6.8)
+    ax.set_xticklabels([f"{y}*" if y == 2020 else str(y) for y in years], fontsize=6.5)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
@@ -618,9 +618,9 @@ def build_environmental_pdf(
     kpi_cards = []
     for k_title, k_val, k_sub, k_col in [
         ("COMPOSITE EHI", f"{report.overall_health_score}/100", f"Mean ({report.water_score},{report.vegetation_score},{report.pollution_score})={raw_mean:.1f}", stress_fg),
-        ("WATER ANALYSIS", f"{report.water_score}/100", f"Water {report.land_ratios.water_pct:.1f}% · MNDWI {report.mndwi:.3f}", BLUE),
-        ("TREE & CANOPY", f"{report.vegetation_score}/100", f"Tree {report.land_ratios.tree_pct:.1f}% · NDVI {report.ndvi:.3f}", EMERALD),
-        ("AIR & POLLUTION", f"{report.pollution_score}/100", f"PM2.5 {report.pm25_ug_m3:.1f} µg/m³ · EPA {report.us_epa_aqi}", AMBER),
+        ("WATER & HYDROLOGY", f"{report.water_score}/100", f"Inland {report.land_ratios.water_pct:.1f}% · MNDWI {report.mndwi:.3f}", BLUE),
+        ("VEGETATION / BIOME", f"{report.vegetation_score}/100", f"Tree {report.land_ratios.tree_pct:.1f}% · NDVI {report.ndvi:.3f}", EMERALD),
+        ("AIR & CHRONIC", f"{report.pollution_score}/100", f"{report.pm25_ug_m3:.1f} µg/m³ ({report.who_annual_ratio:.1f}x WHO) · EPA {report.us_epa_aqi}", AMBER),
     ]:
         kpi_cards.append(
             [
@@ -700,16 +700,17 @@ def build_environmental_pdf(
     story.append(Spacer(1, 4))
 
     m = analysis.metrics
+    prov = analysis.provenance or {}
     raw_telemetry = [
-        ("Vegetation", "NDVI / EVI", f"{m.ndvi:.4f} / {m.evi:.4f}", "Sentinel-2 L2A (B8, B4, B2)"),
-        ("Vegetation", "10m Tree Canopy Share", f"{report.land_ratios.tree_pct:.1f}%", "Google Dynamic World V1 (10m)"),
-        ("Hydrology", "NDWI / MNDWI", f"{m.ndwi:.4f} / {m.mndwi:.4f}", "Sentinel-2 L2A (B3, B8, B11)"),
-        ("Hydrology", "Water / Soil Wetness", f"{report.land_ratios.water_pct:.1f}% / {m.soil_wetness_index if m.soil_wetness_index is not None else 'N/A'}", "Dynamic World 10m + NASA POWER"),
-        ("Thermal", "Land Surface Temp (LST)", f"{m.lst_c:.2f} °C", "Landsat 8/9 Collection 2 Thermal"),
-        ("Urban", "Built-up Impervious Share", f"{report.land_ratios.built_up_pct:.1f}%", "Google Dynamic World V1 (10m)"),
-        ("Air Quality", "Particulate PM2.5 / PM10", f"{m.pm25:.1f} / {m.pm10:.1f} µg/m³", m.aqi_source),
-        ("Air Quality", "Multi-Scale AQI Indices", f"EPA {report.us_epa_aqi} · CPCB {report.india_cpcb_naqi} · EEA {report.eu_eaqi}", "Piecewise-linear EPA / CPCB / EEA"),
-        ("Atmosphere", "NO₂ / SO₂ / CO / Aerosol", f"{m.no2_umol_m2:.1f} / {m.so2_umol_m2:.1f} µmol/m² · {m.co_mmol_m2:.1f} mmol/m² · AI {m.aerosol_index:.2f}", "Sentinel-5P TROPOMI Columns"),
+        ("Biome", "Köppen-Geiger / Ecoregion", f"{m.koppen_class or 'Global'} · {m.ecoregion_name or prov.get('resolve_ecoregion', 'Terrestrial')}", "RESOLVE/ECOREGIONS/2017"),
+        ("Vegetation", "NDVI / EVI (Growing Season)", f"{m.ndvi:.4f} / {m.evi:.4f}", f"Sentinel-2 Cloud Score+ ({prov.get('s2_clear_scenes', '?')} scenes)"),
+        ("Vegetation", "10m Fused Tree Canopy", f"{report.land_ratios.tree_pct:.1f}%", "Dynamic World V1 + ESA WorldCover v200"),
+        ("Hydrology", "Inland Water / JRC Change", f"{report.land_ratios.water_pct:.1f}% (MNDWI {m.mndwi:.3f}) / {m.jrc_water_change_pct:+.1f}%", "JRC GSW v1.4 (Ocean masked)" if m.coastal_ocean_masked else "JRC GSW v1.4 + MNDWI"),
+        ("Hydrology", "Runoff / Soil Wetness / Water Qual", f"Built {report.land_ratios.built_up_pct:.1f}% · Soil {m.soil_wetness_index if m.soil_wetness_index is not None else 'N/A'} · NDCI {m.inland_water_ndci if m.inland_water_ndci is not None else 'N/A'}", "NASA POWER + S2 Optical"),
+        ("Thermal", "Landsat LST & Rural UHI ΔLST", f"{m.lst_c:.2f} °C ({m.lst_anomaly_c:+.2f} °C vs rural {m.rural_lst_c:.1f} °C)" if m.rural_lst_c is not None else f"{m.lst_c:.2f} °C", f"Landsat 8/9 C2 ({prov.get('landsat_clear_scenes', '?')} scenes)"),
+        ("Air Quality", "Annual PM2.5 & Chronic Ratio", f"{m.pm25:.1f} µg/m³ ({m.who_2021_annual_ratio or report.who_annual_ratio:.1f}x WHO 5 µg/m³; {m.national_annual_ratio:.2f}x nat. limit)", _esc(m.aqi_source)),
+        ("Air Quality", "24h-Equivalent AQI Scales", f"US EPA {report.us_epa_aqi} · India CPCB {report.india_cpcb_naqi} · 2024 EU EAQI {report.eu_eaqi}", _esc(m.aqi_basis or "24h-equivalent from full-year mean")),
+        ("Atmosphere", "S5P NO₂ / SO₂ / CO / Aerosol", f"{m.no2_umol_m2:.1f} / {m.so2_umol_m2:.1f} µmol/m² · {m.co_mmol_m2:.1f} mmol/m² · AI {m.aerosol_index:.2f}", "Sentinel-5P OFFL (qa >= 0.75)"),
     ]
     telemetry_rows: list[Any] = [[
         Paragraph("Domain", st_tbl_hdr),
@@ -740,11 +741,11 @@ def build_environmental_pdf(
     story.append(t_tbl)
     story.append(Spacer(1, 8))
 
-    story.append(Paragraph(f"Historical Environmental Observations (2020–{report.observed_year})", st_h2))
+    story.append(Paragraph(f"Consistent Satellite Observations (2020–{report.observed_year})", st_h2))
     story.append(
         Paragraph(
-            f"All years use the identical ±{report.aoi_radius_km:.1f} km AOI bounding polygon and annual Dynamic World 10m composites. "
-            f"Note: 2020–2024 pollution scores use Sentinel-5P TROPOMI columns; {report.observed_year} integrates CAMS PM2.5/PM10.",
+            f"All years use the identical ±{report.aoi_radius_km:.1f} km AOI and evaluate TROPOMI columns uniformly (zero CAMS PM2.5 cliff in {report.observed_year}). "
+            f"*2020 is flagged as a COVID-19 lockdown anomaly year and excluded from baseline atmospheric drift fits.",
             st_small,
         )
     )
@@ -794,9 +795,8 @@ def build_environmental_pdf(
     story.append(Paragraph("Future Scenario Projections (2, 5 & 10 Years)", st_h2))
     story.append(
         Paragraph(
-            f"Anchored to {report.observed_year} baseline Health Score ({report.overall_health_score}/100) using PlanetIQ's "
-            "Annualized Trend & Intervention Sensitivity Model. Scenario A continues observed multi-year trajectories; "
-            "Scenario B models coordinated urban forestry, catchment recharge, and particulate emission abatement.",
+            f"Baseline Drift extrapolates non-parametric Theil-Sen / Mann-Kendall slopes across consistent non-COVID years with 90% confidence intervals. "
+            f"Intervention values show Literature-Bounded AOI Sensitivity Ranges (decoupling hyper-local canopy from regional airshed PM2.5).",
             st_small,
         )
     )
@@ -807,7 +807,7 @@ def build_environmental_pdf(
     proj_rows: list[Any] = [[
         Paragraph("Horizon", st_tbl_hdr),
         Paragraph("Scenario Path", st_tbl_hdr),
-        Paragraph("Health", st_tbl_hdr_c),
+        Paragraph("Health (90% CI)", st_tbl_hdr_c),
         Paragraph("Veg Δ", st_tbl_hdr_c),
         Paragraph("Water Δ", st_tbl_hdr_c),
         Paragraph("Air Δ", st_tbl_hdr_c),
@@ -815,18 +815,23 @@ def build_environmental_pdf(
     ]]
     for p in report.projections:
         f_match = next((f for f in forecasts if f.horizon_years == p.horizon_years and f.scenario == p.scenario), None)
-        scen_label = "Sustainable Intervention" if p.scenario == "sustainable_intervention" else "No Action (Baseline Drift)"
-        model_label = f_match.model_used if f_match else "Annualized Sensitivity Model"
+        scen_label = "Intervention (Sensitivity)" if p.scenario == "sustainable_intervention" else "No Action (Theil-Sen)"
+        model_label = f_match.model_used if f_match else "Theil-Sen / Sensitivity"
+        ci_txt = (
+            f"{p.health_score}/100 ({f_match.health_ci_low}–{f_match.health_ci_high})"
+            if f_match and f_match.health_ci_low is not None and f_match.health_ci_high is not None
+            else f"{p.health_score}/100"
+        )
         proj_rows.append([
             Paragraph(f"<b>+{p.horizon_years} Yr</b>", st_tbl_cell),
             Paragraph(_esc(scen_label), st_tbl_cell),
-            Paragraph(f"<b>{p.health_score}/100</b>", st_tbl_cell),
+            Paragraph(f"<b>{_esc(ci_txt)}</b>", st_tbl_cell),
             Paragraph(f"{p.veg_delta_pct:+.1f}%", st_tbl_cell),
             Paragraph(f"{p.water_delta_pct:+.1f}%", st_tbl_cell),
             Paragraph(f"{p.air_delta_pct:+.1f}%", st_tbl_cell),
             Paragraph(_esc(model_label), st_small),
         ])
-    p_tbl = Table(proj_rows, colWidths=[16 * mm, 38 * mm, 16 * mm, 16 * mm, 17 * mm, 16 * mm, usable_w - 119 * mm])
+    p_tbl = Table(proj_rows, colWidths=[15 * mm, 35 * mm, 27 * mm, 14 * mm, 15 * mm, 14 * mm, usable_w - 120 * mm])
     p_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
@@ -952,14 +957,40 @@ def build_environmental_pdf(
             )
         )
 
-    story.append(Spacer(1, 8))
-    story.append(Paragraph("Scientific Methodology, Governing Equations & Benchmarks", st_h2))
+    story.append(Spacer(1, 7))
+    story.append(Paragraph("Data Provenance, Confidence Tiers & Methodology", st_h2))
+    pillars = (prov.get("pillar_confidence") or {}) if isinstance(prov, dict) else {}
+    oaq_extra = (
+        f" · Nearest: {prov.get('openaq_station_name')} ({prov.get('openaq_distance_km')} km, {prov.get('openaq_coverage_pct')}% days)"
+        if prov.get("openaq_station_name")
+        else ""
+    )
+    prov_rows: list[Any] = [
+        [Paragraph("Provenance Dimension", st_tbl_hdr), Paragraph("Verified Audit Metadata", st_tbl_hdr)],
+        [Paragraph("<b>EO Optical & Thermal Vintage</b>", st_tbl_cell), Paragraph(_esc(f"{prov.get('growing_season_label', 'Growing Season')} ({prov.get('growing_season_window', report.observed_year)}) · S2 clear scenes: {prov.get('s2_clear_scenes', 'N/A')} · Landsat C2 clear scenes: {prov.get('landsat_clear_scenes', 'N/A')}"), st_small)],
+        [Paragraph("<b>CAMS Domain & Grid Snap</b>", st_tbl_cell), Paragraph(_esc(f"{prov.get('cams_domain', 'cams_global')} (~{prov.get('cams_resolution_km', 45)} km) · Snapped ({prov.get('cams_snapped_lat', 'N/A')}, {prov.get('cams_snapped_lon', 'N/A')}) · {prov.get('aq_averaging_period', 'Full-year CAMS hourly mean')}"), st_small)],
+        [Paragraph("<b>OpenAQ Ground Calibration</b>", st_tbl_cell), Paragraph(_esc(f"{prov.get('openaq_status', 'Not configured')}{oaq_extra}"), st_small)],
+        [Paragraph("<b>Pillar Confidence Tiers</b>", st_tbl_cell), Paragraph(_esc(f"Vegetation: {pillars.get('vegetation', 'Medium')} · Water/Hydrology: {pillars.get('water_hydrology', 'Medium')} · Thermal UHI: {pillars.get('thermal_uhi', 'Medium')} · Air Quality: {pillars.get('air_quality', 'Low')}"), st_small)],
+    ]
+    prov_tbl = Table(prov_rows, colWidths=[46 * mm, usable_w - 46 * mm])
+    prov_tbl.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
+            ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ])
+    )
+    story.append(prov_tbl)
+    story.append(Spacer(1, 5))
+
     method_notes = [
-        "<b>Vegetation &amp; Tree Cover:</b> Sentinel-2 L2A NDVI = (B8 − B4) / (B8 + B4) and EVI = 2.5·(B8 − B4) / (B8 + 6·B4 − 7.5·B2 + 1), paired with Google Dynamic World V1 (10m) tree probability.",
-        "<b>Surface Water &amp; Hydrology:</b> Sentinel-2 NDWI = (B3 − B8) / (B3 + B8) and MNDWI = (B3 − B11) / (B3 + B11) distinguish open water from impervious asphalt and built-up roofs.",
-        "<b>Air Quality &amp; Regulatory Benchmarks:</b> Ground PM2.5 is evaluated against WHO 2021 AQG (15 µg/m³ 24h / 5 µg/m³ annual) and converted deterministically via piecewise-linear US EPA 2024 AQI, India CPCB NAQI, and European EEA EAQI breakpoints.",
-        "<b>Composite Environmental Health Index (EHI):</b> Equal-weighted mean round((Water + Vegetation + Pollution) / 3) classified into Green (70–100), Yellow (40–69), and Red (0–39). Sentinel-5P measures vertical tropospheric columns, not street-level breathing monitors; Landsat LST measures radiative surface temperature, not 2m air temperature.",
-        "<b>Prototype Notice:</b> PlanetIQ is a citizen/research geospatial intelligence platform (unrelated to commercial PlanetiQ GNSS-RO weather satellites).",
+        "<b>Vegetation &amp; Biome Normalization:</b> Sentinel-2 SR masked with Cloud Score+ (cs_cdf &gt;= 0.60) &amp; fused with ESA WorldCover v200; scored vs. 1 km Köppen-Geiger &amp; RESOLVE 2017 biome quantiles and rural buffer ΔLST.",
+        "<b>Hydrology &amp; Water Health:</b> Evaluates catchment impervious runoff, JRC/GSW1_4 occurrence change, NASA POWER soil moisture, and inland S2 optical turbidity/NDCI (marine oceans masked).",
+        "<b>Air Quality &amp; 2024–2025 Regulatory Indices:</b> Annual PM2.5 evaluated against WHO 2021 (5 µg/m³) &amp; national annual limits; May 2024 US EPA, continuous India CPCB (60–90→100–200), and Revised 2024 EEA EU EAQI (0–5, 5–15, 15–50, 50–90, 90–140) labeled explicitly as 24h-equivalent.",
+        "<b>Attribution &amp; Prototype Notice:</b> Air &amp; ERA5 archives via Open-Meteo / Copernicus CAMS (CC BY 4.0) &amp; OpenAQ v3. PlanetIQ is a research intelligence platform (unrelated to commercial PlanetiQ GNSS-RO).",
     ]
     for note in method_notes:
         story.append(Paragraph(f"• {note}", st_small))

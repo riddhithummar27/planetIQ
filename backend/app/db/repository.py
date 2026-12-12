@@ -307,6 +307,8 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
                 vegetation_score=o.vegetation_score,
                 pollution_score=o.pollution_score,
                 health_score=o.health_score,
+                is_covid_anomaly=(o.year == 2020),
+                methodology_track="consistent_satellite_2020_2025",
             )
         )
 
@@ -349,6 +351,7 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
             for a in alert_rows
         ],
         satellite_tile_url=loc.satellite_tile_url or "",
+        provenance=meta.get("provenance") or {},
     )
 
 

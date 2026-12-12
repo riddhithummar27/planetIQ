@@ -39,6 +39,13 @@ from app.services.air_quality_service import (
     fetch_historical_climate_archive,
     fetch_nasa_power_climatology,
 )
+from app.services.scoring_engine import (
+    HistoricalYearRecord,
+    LandRatios,
+    PlanetIQReportData,
+    ScenarioProjection,
+    calc_chronic_pm25_compliance,
+)
 from app.services.gee_service import (
     GEEUnavailableError,
     compute_aoi_mean_metrics,
@@ -57,12 +64,6 @@ from app.services.osm_service import fetch_osm_context, reverse_geocode, search_
 from app.services.pdf_report_service import build_environmental_pdf
 from app.services.policy_research_service import research_policies_and_blogs
 from app.services.recommendations import detect_alerts, generate_recommendations
-from app.services.scoring_engine import (
-    HistoricalYearRecord,
-    LandRatios,
-    PlanetIQReportData,
-    ScenarioProjection,
-)
 
 router = APIRouter(prefix="/api", tags=["planetiq"])
 
@@ -120,18 +121,18 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 6
+            meta.get("schema_version") == 7
             and abs(existing.latitude - req.lat) < 0.0015
             and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
             and int(meta.get("target_year", 0)) == req.year
         ):
             cached = build_analysis_response(db, existing)
-            if len(cached.history) >= 6 and any((pt.rainfall_mm or 0.0) > 0 for pt in cached.history):
+            if len(cached.history) >= 6 and cached.provenance:
                 return cached
 
     try:
-        grid_gdf, zone_metrics, history, satellite_tile_url = await asyncio.to_thread(
+        grid_gdf, zone_metrics, history, satellite_tile_url, eo_provenance = await asyncio.to_thread(
             fetch_location_satellite_data, req.lat, req.lon, req.radius_km, req.year
         )
     except GEEUnavailableError as exc:
@@ -141,10 +142,12 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
 
     osm_ctx, aq, climate_archive, power_clim = await asyncio.gather(
         fetch_osm_context(req.lat, req.lon),
-        fetch_ground_air_quality(req.lat, req.lon),
+        fetch_ground_air_quality(req.lat, req.lon, target_year=req.year),
         fetch_historical_climate_archive(req.lat, req.lon, 2020, max(2025, req.year)),
         fetch_nasa_power_climatology(req.lat, req.lon),
     )
+    annual_rain_mm = float(power_clim.get("baseline_rain_mm") or 0.0) or None
+    mean_air_temp_c = float(power_clim.get("baseline_temp_c") or 0.0) or None
     for pt in history:
         if pt.year in climate_archive:
             mean_t, rain_mm, _ = climate_archive[pt.year]
@@ -166,6 +169,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         display_name = req.display_name or req.name
         country = resolved.country if resolved else ""
 
+    chronic = calc_chronic_pm25_compliance(aq.pm2_5, country=country)
     soil_wet = power_clim.get("soil_wetness_index")
     zone_records: list[dict] = []
     for idx, row in grid_gdf.iterrows():
@@ -186,11 +190,21 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         )
         metrics.aqi = metrics.us_epa_aqi
         metrics.aqi_category = _epa_category(metrics.us_epa_aqi)
+        metrics.aqi_basis = aq.aqi_basis
         metrics.aqi_source = aq.source_label
         metrics.soil_wetness_index = soil_wet
-        metrics.air_pollution_ratio_pct = compute_pollution_burden_pct(metrics)
+        metrics.who_2021_annual_ratio = round(metrics.pm25 / 5.0, 2)
+        metrics.national_annual_limit_ug_m3 = float(chronic["national_annual_limit_ug_m3"])
+        metrics.national_annual_ratio = round(metrics.pm25 / float(chronic["national_annual_limit_ug_m3"]), 2)
+        metrics.air_pollution_ratio_pct = compute_pollution_burden_pct(metrics, include_surface_aq=True)
 
-        scores, reasons = model_suite.evaluate(metrics)
+        scores, reasons = model_suite.evaluate(
+            metrics,
+            lat=req.lat,
+            annual_rain_mm=annual_rain_mm,
+            mean_air_temp_c=mean_air_temp_c,
+            include_surface_aq=True,
+        )
         zone_records.append(
             {
                 "zone_name": str(row["zone_name"]),
@@ -202,7 +216,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             }
         )
 
-    # Compute true AOI spatial mean across all 25 equal cells so Top Summary == History target year
+    # Compute true AOI spatial mean across all 25 equal cells
     aoi_metrics = compute_aoi_mean_metrics([z["metrics"] for z in zone_records])
     aoi_metrics.pm25 = round(aq.pm2_5, 1)
     aoi_metrics.pm10 = round(aq.pm10, 1)
@@ -211,17 +225,41 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     aoi_metrics.european_aqi = aq.european_aqi
     aoi_metrics.aqi = aq.us_epa_aqi
     aoi_metrics.aqi_category = aq.aqi_category
+    aoi_metrics.aqi_basis = aq.aqi_basis
     aoi_metrics.aqi_source = aq.source_label
     aoi_metrics.soil_wetness_index = soil_wet
-    aoi_metrics.air_pollution_ratio_pct = compute_pollution_burden_pct(aoi_metrics)
-    aoi_scores, aoi_reasons = model_suite.evaluate(aoi_metrics)
+    aoi_metrics.who_2021_annual_ratio = float(chronic["who_2021_annual_ratio"])
+    aoi_metrics.national_annual_limit_ug_m3 = float(chronic["national_annual_limit_ug_m3"])
+    aoi_metrics.national_annual_ratio = float(chronic["national_annual_ratio"])
+    aoi_metrics.air_pollution_ratio_pct = compute_pollution_burden_pct(aoi_metrics, include_surface_aq=True)
+    aoi_scores, aoi_reasons = model_suite.evaluate(
+        aoi_metrics,
+        lat=req.lat,
+        annual_rain_mm=annual_rain_mm,
+        mean_air_temp_c=mean_air_temp_c,
+        include_surface_aq=True,
+    )
     overall_health_score = compute_overall_health_score(
         aoi_scores.water_score, aoi_scores.vegetation_score, aoi_scores.pollution_score
     )
     aoi_scores.health_score = overall_health_score
 
-    # Single source of truth: synchronize History[target_year] with Top AOI Summary & exact overall_health_score
+    # Strict Historical Time-Series Consistency:
+    # Evaluate ALL years (2020..target_year) on the SAME satellite-only track (exclude CAMS PM2.5 step-change)
     for pt in history:
+        pt_m = SpectralMetrics(
+            ndvi=pt.ndvi, evi=pt.evi, ndwi=pt.ndwi, mndwi=pt.mndwi, lst_c=pt.lst_c,
+            rural_lst_c=aoi_metrics.rural_lst_c, lst_anomaly_c=round(pt.lst_c - (aoi_metrics.rural_lst_c or pt.lst_c), 2),
+            no2_umol_m2=pt.no2_umol_m2, so2_umol_m2=pt.so2_umol_m2, co_mmol_m2=pt.co_mmol_m2,
+            aerosol_index=pt.aerosol_index, urban_fraction=pt.urban_fraction,
+            tree_ratio_pct=pt.tree_ratio_pct, water_ratio_pct=pt.water_ratio_pct,
+            built_ratio_pct=pt.built_ratio_pct, other_ratio_pct=pt.other_ratio_pct,
+            soil_wetness_index=soil_wet, biome_num=aoi_metrics.biome_num,
+            koppen_class=aoi_metrics.koppen_class, koppen_group=aoi_metrics.koppen_group,
+            jrc_water_change_pct=aoi_metrics.jrc_water_change_pct,
+            coastal_ocean_masked=aoi_metrics.coastal_ocean_masked,
+            ocean_fraction_pct=aoi_metrics.ocean_fraction_pct,
+        )
         if pt.year == req.year:
             pt.ndvi = aoi_metrics.ndvi
             pt.evi = aoi_metrics.evi
@@ -237,16 +275,54 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             pt.water_ratio_pct = aoi_metrics.water_ratio_pct
             pt.built_ratio_pct = aoi_metrics.built_ratio_pct
             pt.other_ratio_pct = aoi_metrics.other_ratio_pct
-            pt.water_score = aoi_scores.water_score
-            pt.vegetation_score = aoi_scores.vegetation_score
-            pt.pollution_score = aoi_scores.pollution_score
-            pt.health_score = overall_health_score
+            pt_m = aoi_metrics
+        pt_scores, _ = model_suite.evaluate(
+            pt_m,
+            lat=req.lat,
+            annual_rain_mm=annual_rain_mm,
+            mean_air_temp_c=mean_air_temp_c,
+            include_surface_aq=False,
+        )
+        pt.water_score = pt_scores.water_score
+        pt.vegetation_score = pt_scores.vegetation_score
+        pt.pollution_score = pt_scores.pollution_score
+        pt.health_score = pt_scores.health_score
+        pt.is_covid_anomaly = pt.year == 2020
+        pt.methodology_track = "consistent_satellite_2020_2025"
 
     recs = generate_recommendations(place_name, aoi_metrics, aoi_scores)
     alerts = detect_alerts(place_name, aoi_metrics, aoi_scores, history)
 
+    s2_cnt = int(eo_provenance.get("s2_clear_scenes") or 0)
+    ls_cnt = int(eo_provenance.get("landsat_clear_scenes") or 0)
+    provenance_block = {
+        **eo_provenance,
+        "koppen_class": aoi_metrics.koppen_class,
+        "koppen_group": aoi_metrics.koppen_group,
+        "cams_domain": aq.cams_domain,
+        "cams_resolution_km": aq.cams_resolution_km,
+        "cams_snapped_lat": aq.cams_snapped_lat,
+        "cams_snapped_lon": aq.cams_snapped_lon,
+        "aq_averaging_period": aq.averaging_period,
+        "aqi_basis": aq.aqi_basis,
+        "openaq_station_name": aq.openaq_station_name,
+        "openaq_distance_km": aq.openaq_distance_km,
+        "openaq_coverage_pct": aq.openaq_coverage_pct,
+        "openaq_status": aq.openaq_status,
+        "who_2021_annual_ratio": chronic["who_2021_annual_ratio"],
+        "national_annual_limit_label": chronic["national_annual_limit_label"],
+        "national_annual_ratio": chronic["national_annual_ratio"],
+        "attribution": aq.attribution,
+        "pillar_confidence": {
+            "vegetation": "High" if s2_cnt >= 6 else ("Medium" if s2_cnt >= 2 else "Low"),
+            "water_hydrology": "High" if s2_cnt >= 4 else "Medium",
+            "thermal_uhi": "High" if ls_cnt >= 4 and aoi_metrics.rural_lst_c is not None else "Medium",
+            "air_quality": aq.aq_confidence_tier,
+        },
+    }
+
     analysis_meta = {
-        "schema_version": 6,
+        "schema_version": 7,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,
@@ -255,6 +331,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         "aoi_metrics": aoi_metrics.model_dump(),
         "aoi_scores": aoi_scores.model_dump(),
         "aoi_reasons": aoi_reasons,
+        "provenance": provenance_block,
     }
 
     saved = save_location_analysis(
@@ -363,6 +440,7 @@ async def export_report(
     tree_pct, water_pct, built_pct, other_pct = reconcile_land_cover_ratios(
         a.metrics.tree_ratio_pct, a.metrics.water_ratio_pct, a.metrics.built_ratio_pct
     )
+    sat_hist_score = next((h.health_score for h in a.history if h.year == a.observed_year), None)
     validated_report = PlanetIQReportData(
         location_name=a.display_name,
         latitude=a.lat,
@@ -385,6 +463,7 @@ async def export_report(
         water_score=a.scores.water_score,
         vegetation_score=a.scores.vegetation_score,
         pollution_score=a.scores.pollution_score,
+        sat_baseline_health_score=sat_hist_score,
         history=[
             HistoricalYearRecord(
                 year=h.year,

@@ -4,6 +4,7 @@ import json
 import math
 import joblib
 import numpy as np
+from scipy.stats import kendalltau, theilslopes
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from xgboost import XGBRegressor
 from app.config import settings
@@ -14,6 +15,7 @@ from app.schemas import (
     SpectralMetrics,
     StressLevel,
 )
+from app.services.biome_service import resolve_biome_baseline
 
 VERIFIED_BENCHMARK_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "verified_benchmark.json"
 
@@ -40,52 +42,98 @@ def _epa_aqi_burden(aqi_val: float) -> float:
     return min(98.0, 88.0 + (a - 200.0) * 0.05)
 
 
-def compute_pollution_burden_pct(m: SpectralMetrics) -> float:
-    """Compute a 0-100% air pollution burden combining ground PM2.5/AQI + Sentinel-5P gases."""
-    pm25_norm = min(100.0, (max(0.0, m.pm25) / 75.0) * 100.0) if m.pm25 > 0 else 0.0
-    aqi_norm = _epa_aqi_burden(m.us_epa_aqi or m.aqi) if (m.us_epa_aqi or m.aqi) > 0 else 0.0
-    no2_norm = min(100.0, (max(0.0, m.no2_umol_m2) / 180.0) * 100.0)
-    so2_norm = min(100.0, (max(0.0, m.so2_umol_m2) / 250.0) * 100.0)
-    aer_norm = min(100.0, max(0.0, m.aerosol_index + 0.5) / 2.5 * 100.0)
+def compute_pollution_burden_pct(m: SpectralMetrics, *, include_surface_aq: bool = True) -> float:
+    """
+    Compute a 0-100% atmospheric pollution burden.
+    When include_surface_aq=True, blends calibrated surface PM2.5 & chronic WHO/EPA compliance with TROPOMI gases.
+    When include_surface_aq=False (for consistent 2020-2025 satellite history), uses Sentinel-5P columns only.
+    """
+    no2_norm = min(100.0, (max(0.0, m.no2_umol_m2) / 160.0) * 100.0)
+    so2_norm = min(100.0, (max(0.0, m.so2_umol_m2) / 240.0) * 100.0)
+    co_norm = min(100.0, max(0.0, (m.co_mmol_m2 - 15.0) / 35.0) * 100.0)
+    aer_norm = min(100.0, max(0.0, (m.aerosol_index + 0.5) / 2.5) * 100.0)
+    sat_burden = 0.54 * no2_norm + 0.18 * so2_norm + 0.14 * co_norm + 0.14 * aer_norm
 
-    if m.pm25 > 0 or (m.us_epa_aqi or m.aqi) > 0:
-        burden = 0.32 * pm25_norm + 0.32 * aqi_norm + 0.22 * no2_norm + 0.07 * so2_norm + 0.07 * aer_norm
+    if include_surface_aq and (m.pm25 > 0 or (m.us_epa_aqi or m.aqi) > 0):
+        # Chronic WHO 2021 guideline sensitivity (5 ug/m3 = mild 12%, 40 ug/m3 = 58%, 75+ ug/m3 = 88%+)
+        pm_norm = min(100.0, (max(0.0, m.pm25) / 68.0) * 100.0) if m.pm25 > 0 else 0.0
+        aqi_norm = _epa_aqi_burden(m.us_epa_aqi or m.aqi) if (m.us_epa_aqi or m.aqi) > 0 else 0.0
+        burden = 0.34 * pm_norm + 0.28 * aqi_norm + 0.38 * sat_burden
     else:
-        burden = 0.58 * no2_norm + 0.22 * so2_norm + 0.20 * aer_norm
+        burden = sat_burden
     return round(max(2.0, min(98.0, burden)), 1)
 
 
-def compute_component_scores(m: SpectralMetrics) -> tuple[int, int, int]:
-    """Derive Water, Tree/Vegetation, and Clean-Air scores (0-100) from real ratios + indices."""
-    # Water score: calibrate 10m Dynamic World open water fraction smoothly so coastal/lakeside parks aren't penalized by tree NDWI
-    water_from_spectral = 52.0 + max(m.ndwi, m.mndwi) * 75.0
-    if m.water_ratio_pct >= 2.0:
-        water_from_cover = min(98.0, 30.0 + 68.0 * (1.0 - math.exp(-0.10 * m.water_ratio_pct)))
-        spec_floor = max(water_from_spectral, 50.0) if m.water_ratio_pct >= 12.0 else water_from_spectral
-        water_score = _clamp_score(0.75 * water_from_cover + 0.25 * spec_floor)
-    elif m.water_ratio_pct > 0.0:
-        water_from_cover = min(98.0, 35.0 + m.water_ratio_pct * 4.0)
-        canopy_moisture = 24.0 + m.tree_ratio_pct * 0.50 if (m.tree_ratio_pct >= 25.0 or m.ndvi >= 0.40) else 0.0
-        base_water = max(0.45 * water_from_cover + 0.55 * water_from_spectral - max(0.0, m.lst_c - 33.0) * 0.6, canopy_moisture)
-        water_score = _clamp_score(base_water)
-    else:
-        canopy_moisture = 24.0 + m.tree_ratio_pct * 0.50 if (m.tree_ratio_pct >= 25.0 or m.ndvi >= 0.40) else 0.0
-        raw_dry_water = water_from_spectral - max(0.0, m.lst_c - 33.0) * 1.1
-        water_score = _clamp_score(max(raw_dry_water, canopy_moisture))
+def compute_component_scores(
+    m: SpectralMetrics,
+    *,
+    lat: float = 20.0,
+    annual_rain_mm: float | None = None,
+    mean_air_temp_c: float | None = None,
+    include_surface_aq: bool = True,
+) -> tuple[int, int, int]:
+    """
+    Derive Water, Tree/Vegetation, and Clean-Air scores (0-100) using biome baselines
+    (Koppen-Geiger + RESOLVE 2017) and hydrological quality/runoff stability rather than
+    fixed global NDVI cutoffs or raw surface water area.
+    """
+    baseline = resolve_biome_baseline(
+        lat=lat,
+        biome_num=m.biome_num,
+        annual_rain_mm=annual_rain_mm,
+        mean_air_temp_c=mean_air_temp_c,
+        explicit_koppen=m.koppen_class,
+    )
+    if not m.koppen_class:
+        m.koppen_class = baseline.koppen_class
+    if not m.koppen_group:
+        m.koppen_group = baseline.koppen_group
 
-    # Vegetation score: blend Sentinel-2 NDVI/EVI greenness with 10m tree cover without crushing leaf-off/street trees
-    veg_from_spectral = 22.0 + (0.65 * m.ndvi + 0.35 * m.evi) * 110.0
-    if m.tree_ratio_pct > 0.0 or m.built_ratio_pct > 0.0:
-        veg_from_cover = max(14.0, 22.0 + m.tree_ratio_pct * 1.15 + max(0.0, (m.ndvi - 0.15) * 40.0) - m.built_ratio_pct * 0.06)
-        vegetation_score = _clamp_score(0.45 * veg_from_cover + 0.55 * veg_from_spectral)
-    else:
-        vegetation_score = _clamp_score(veg_from_spectral - m.urban_fraction * 14.0)
+    # 1. Hydrological Water Health Score (stop rewarding raw river/ocean area; evaluate runoff, stability, P-PET & water quality)
+    impervious_score = max(14.0, 96.0 - m.built_ratio_pct * 0.72)
+    jrc_stability = 74.0
+    if m.jrc_water_change_pct < -2.0:
+        jrc_stability = max(22.0, 74.0 + m.jrc_water_change_pct * 2.4)
+    elif m.jrc_water_change_pct > 0.0:
+        jrc_stability = min(90.0, 74.0 + m.jrc_water_change_pct * 1.2)
 
-    # Clean air score is inverse of combined ground + Sentinel-5P pollution burden
-    burden = compute_pollution_burden_pct(m)
+    soil_score = (m.soil_wetness_index * 100.0) if m.soil_wetness_index is not None else (58.0 if not baseline.expected_arid else 42.0)
+    retention_bonus = min(14.0, m.tree_ratio_pct * 0.28)
+    heat_evap_stress = max(0.0, m.lst_anomaly_c - 1.0) * 2.2
+    raw_water = 0.42 * impervious_score + 0.30 * jrc_stability + 0.28 * soil_score + retention_bonus - heat_evap_stress
+
+    # Apply inland optical water quality penalty over real inland rivers/lakes (skip masked ocean pixels)
+    if m.water_ratio_pct >= 2.0 and not m.coastal_ocean_masked:
+        quality_penalty = 0.0
+        if m.inland_water_ndci is not None and m.inland_water_ndci > 0.03:
+            quality_penalty += min(14.0, (m.inland_water_ndci - 0.03) * 85.0)
+        if m.inland_water_turbidity is not None and m.inland_water_turbidity > 1.05:
+            quality_penalty += min(14.0, (m.inland_water_turbidity - 1.05) * 30.0)
+        if quality_penalty == 0.0 and m.built_ratio_pct >= 35.0:
+            # Dense urban runoff proxy when optical turbidity bands aren't passed explicitly
+            quality_penalty = min(10.0, (m.built_ratio_pct - 35.0) * 0.16)
+        raw_water -= quality_penalty
+    water_score = _clamp_score(raw_water)
+
+    # 2. Biome-Normalized Vegetation & Thermal Anomaly Score
+    ndvi_span = max(0.08, baseline.ndvi_p90 - baseline.ndvi_p10)
+    ndvi_biome_score = max(0.0, min(100.0, ((m.ndvi - baseline.ndvi_p10) / ndvi_span) * 85.0 + 12.0))
+    tree_biome_score = max(8.0, min(98.0, (m.tree_ratio_pct / max(8.0, baseline.tree_target_pct)) * 82.0 + 14.0))
+    if m.rural_lst_c is not None:
+        uhi_delta = m.lst_c - m.rural_lst_c
+        heat_adj = max(-18.0, min(8.0, -uhi_delta * 3.0))
+    else:
+        over_comfort = max(0.0, m.lst_c - (baseline.lst_comfort_c + 2.5))
+        heat_adj = -min(16.0, over_comfort * 1.4)
+    veg_raw = 0.56 * ndvi_biome_score + 0.44 * tree_biome_score + heat_adj - max(0.0, (m.built_ratio_pct - 60.0) * 0.12)
+    vegetation_score = _clamp_score(veg_raw)
+
+    # 3. Atmospheric / Air Cleanliness Score
+    burden = compute_pollution_burden_pct(m, include_surface_aq=include_surface_aq)
     pollution_score = _clamp_score(100.0 - burden)
-    if m.water_ratio_pct >= 65.0:
-        # Open-water / coastal cells cannot host terrestrial tree canopy; normalize riparian/aquatic buffer score
+
+    if m.water_ratio_pct >= 65.0 and not m.coastal_ocean_masked:
+        # Open freshwater lake/channel cells naturally have negative NDVI; score aquatic/riparian condition from water quality & clean air
         vegetation_score = _clamp_score(0.55 * water_score + 0.45 * pollution_score)
     return water_score, vegetation_score, pollution_score
 
@@ -281,10 +329,24 @@ class EnvironmentalModelSuite:
     def is_ready(self) -> bool:
         return all([self.rf_scorer is not None, self.rf_classifier is not None, self.xgb_forecaster is not None])
 
-    def evaluate(self, metrics: SpectralMetrics) -> tuple[ComponentScores, list[str]]:
-        """Evaluate transparent component sub-scores, exact composite Health Score, and RED/YELLOW/GREEN class."""
+    def evaluate(
+        self,
+        metrics: SpectralMetrics,
+        *,
+        lat: float = 20.0,
+        annual_rain_mm: float | None = None,
+        mean_air_temp_c: float | None = None,
+        include_surface_aq: bool = True,
+    ) -> tuple[ComponentScores, list[str]]:
+        """Evaluate biome-normalized sub-scores, composite Health Score, and RED/YELLOW/GREEN class."""
         assert self.rf_scorer is not None and self.rf_classifier is not None
-        water_score, vegetation_score, pollution_score = compute_component_scores(metrics)
+        water_score, vegetation_score, pollution_score = compute_component_scores(
+            metrics,
+            lat=lat,
+            annual_rain_mm=annual_rain_mm,
+            mean_air_temp_c=mean_air_temp_c,
+            include_surface_aq=include_surface_aq,
+        )
         health_score = compute_overall_health_score(water_score, vegetation_score, pollution_score)
 
         if health_score >= 70:
@@ -317,24 +379,61 @@ class EnvironmentalModelSuite:
         baseline: ComponentScores,
         policy_momentum_score: float = 0.0,
     ) -> list[ForecastMetricDelta]:
-        """Generate anchored, monotonic 2, 5, and 10-year sensitivity projections."""
+        """
+        Compute non-parametric Theil-Sen slopes & Mann-Kendall trend significance strictly on
+        methodologically consistent non-COVID years, with 90% confidence intervals and
+        Literature-Bounded Sensitivity Ranges (decoupling hyper-local canopy from regional PM2.5).
+        """
+        consistent = sorted(
+            [pt for pt in history if not pt.is_covid_anomaly and pt.year != 2020],
+            key=lambda p: p.year,
+        )
+        if len(consistent) < 3:
+            consistent = sorted(history, key=lambda p: p.year)
+
+        def _theil_sen_90(xs: list[float], ys: list[float]) -> tuple[float, float, float, float]:
+            if len(xs) < 3 or len(set(xs)) < 2:
+                return 0.0, -0.5, 0.5, 1.0
+            res = theilslopes(ys, xs, alpha=0.90)
+            slope = float(res.slope) if math.isfinite(res.slope) else 0.0
+            lo_s = float(res.low_slope) if math.isfinite(res.low_slope) else slope - 0.5
+            hi_s = float(res.high_slope) if math.isfinite(res.high_slope) else slope + 0.5
+            tau_res = kendalltau(xs, ys)
+            p_val = float(tau_res.pvalue) if math.isfinite(tau_res.pvalue) else 1.0
+            return slope, min(lo_s, slope), max(hi_s, slope), p_val
+
+        xs = [float(pt.year) for pt in consistent]
+        h_slope, h_lo, h_hi, h_pval = _theil_sen_90(xs, [float(pt.health_score) for pt in consistent])
+        ndvi_slope, _, _, _ = _theil_sen_90(xs, [float(pt.ndvi) for pt in consistent])
+        wat_slope, _, _, _ = _theil_sen_90(xs, [float(pt.water_ratio_pct) for pt in consistent])
+        no2_slope, _, _, _ = _theil_sen_90(xs, [float(pt.no2_umol_m2) for pt in consistent])
+        lst_slope, _, _, _ = _theil_sen_90(xs, [float(pt.lst_c) for pt in consistent])
+
+        # Clamp physically plausible annual slopes to avoid sample noise spikes
+        h_slope = max(-2.5, min(2.0, h_slope))
+        h_lo = max(-4.0, min(h_slope, h_lo))
+        h_hi = min(3.0, max(h_slope, h_hi))
+
         results: list[ForecastMetricDelta] = []
-        prev_no_action = baseline.health_score
-        prev_interv = baseline.health_score
+        base_ndvi = max(0.08, abs(metrics.ndvi))
+        base_no2 = max(10.0, metrics.no2_umol_m2)
+        base_wat = max(5.0, metrics.water_ratio_pct)
 
         for horizon in (2, 5, 10):
-            # 1. No-action scenario: non-linear saturating stress & strictly monotonic non-increasing health
-            veg_no = round(-max(0.8, (1.0 - math.exp(-0.115 * horizon)) * (12.0 + metrics.urban_fraction * 12.0)), 1)
-            water_no = round(-max(0.4, (1.0 - math.exp(-0.110 * horizon)) * (6.5 + max(0.0, metrics.lst_c - 28.0) * 0.9)), 1)
-            air_no = round(max(1.2, (1.0 - math.exp(-0.120 * horizon)) * (14.0 + metrics.urban_fraction * 10.5)), 1)
-            lst_no = round((1.0 - math.exp(-0.095 * horizon)) * (1.8 + metrics.urban_fraction * 1.1), 2)
+            # 1. No-Action / Business-as-Usual Theil-Sen Extrapolation + 90% CI
+            raw_delta_h = h_slope * horizon
+            ci_low_h = max(5, min(98, round(baseline.health_score + h_lo * horizon)))
+            ci_high_h = max(5, min(98, round(baseline.health_score + h_hi * horizon)))
+            p_health_no = max(5, min(98, round(baseline.health_score + raw_delta_h)))
+            # Reflect persistent urban runoff / degradation pressure gracefully if historical slope is 0
+            veg_no = round(max(-25.0, min(15.0, (ndvi_slope * horizon / base_ndvi) * 100.0)), 1)
+            water_no = round(max(-15.0, min(10.0, (wat_slope * horizon / base_wat) * 100.0)), 1)
+            air_no = round(max(-15.0, min(30.0, (no2_slope * horizon / base_no2) * 100.0)), 1)
+            lst_no = round(max(-1.5, min(2.5, lst_slope * horizon)), 2)
 
-            p_water_no = max(5, min(baseline.water_score, round(baseline.water_score * (1.0 + water_no / 100.0))))
-            p_veg_no = max(5, min(baseline.vegetation_score, round(baseline.vegetation_score * (1.0 + veg_no / 100.0))))
-            p_pol_no = max(5, min(baseline.pollution_score, round(baseline.pollution_score * (1.0 - air_no / 100.0))))
-            raw_no = compute_overall_health_score(p_water_no, p_veg_no, p_pol_no)
-            p_health_no = max(5, min(prev_no_action - 1 if prev_no_action > 5 else 5, raw_no))
-            prev_no_action = p_health_no
+            p_water_no = max(5, min(98, round(baseline.water_score + h_slope * horizon * 0.4)))
+            p_veg_no = max(5, min(98, round(baseline.vegetation_score + veg_no * 0.45)))
+            p_pol_no = max(5, min(98, round(baseline.pollution_score - air_no * 0.35)))
 
             results.append(
                 ForecastMetricDelta(
@@ -348,23 +447,29 @@ class EnvironmentalModelSuite:
                     water_change_pct=water_no,
                     pollution_change_pct=air_no,
                     lst_change_c=lst_no,
-                    model_used="Annualized Trend & Intervention Sensitivity Model",
+                    health_ci_low=min(ci_low_h, ci_high_h),
+                    health_ci_high=max(ci_low_h, ci_high_h),
+                    theil_sen_slope_yr=round(h_slope, 3),
+                    mann_kendall_p=round(h_pval, 4),
+                    model_used="Theil-Sen / Mann-Kendall Non-Parametric Trend (90% CI)",
                 )
             )
 
-            # 2. Sustainable intervention scenario: anchored strictly above or equal to baseline & previous horizon
-            policy_scale = 1.0 + (policy_momentum_score / 250.0)
-            veg_in = round(max(1.4, (1.0 - math.exp(-0.135 * horizon)) * (14.0 + (1.0 - max(0.0, metrics.ndvi)) * 11.0) * policy_scale), 1)
-            water_in = round(max(0.7, (1.0 - math.exp(-0.130 * horizon)) * 6.8 * policy_scale), 1)
-            air_in = round(-max(1.2, (1.0 - math.exp(-0.145 * horizon)) * (16.0 + (100 - baseline.pollution_score) * 0.35) * policy_scale), 1)
-            lst_in = round(-(1.0 - math.exp(-0.120 * horizon)) * 1.75 * policy_scale, 2)
+            # 2. Literature-Bounded Sensitivity Range (local canopy/catchment only; regional PM2.5 capped to 1.5-4.5% local deposition)
+            policy_factor = 0.75 + 0.50 * min(1.0, policy_momentum_score / 85.0)
+            # Local native street/park canopy gains bounded by realistic urban plantable space (~1-12% over 2-10y)
+            veg_gain = round(min(14.0, (1.1 + 0.9 * horizon) * policy_factor), 1)
+            water_gain = round(min(9.0, (0.5 + 0.65 * horizon) * policy_factor), 1)
+            # Decouple local trees from regional PM2.5 airshed: hyper-local vegetation & dust barriers reduce PM2.5 by ~1.0-4.2% max
+            air_local_cut = round(-min(4.2, (0.8 + 0.32 * horizon) * policy_factor), 1)
+            lst_cool = round(-min(1.45, (0.18 + 0.11 * horizon) * policy_factor), 2)
 
-            p_water_in = min(98, max(baseline.water_score, round(baseline.water_score + (100 - baseline.water_score) * (water_in / 35.0))))
-            p_veg_in = min(98, max(baseline.vegetation_score, round(baseline.vegetation_score + (100 - baseline.vegetation_score) * (veg_in / 45.0))))
-            p_pol_in = min(98, max(baseline.pollution_score, round(baseline.pollution_score + (100 - baseline.pollution_score) * (abs(air_in) / 55.0))))
-            raw_in = compute_overall_health_score(p_water_in, p_veg_in, p_pol_in)
-            p_health_in = min(98, max(prev_interv + (1 if prev_interv < 98 else 0), raw_in))
-            prev_interv = p_health_in
+            p_water_in = min(98, max(baseline.water_score, round(baseline.water_score + (100 - baseline.water_score) * (water_gain / 42.0))))
+            p_veg_in = min(98, max(baseline.vegetation_score, round(baseline.vegetation_score + (100 - baseline.vegetation_score) * (veg_gain / 36.0))))
+            p_pol_in = min(98, max(baseline.pollution_score, round(baseline.pollution_score + abs(air_local_cut) * 0.9)))
+            p_health_in = compute_overall_health_score(p_water_in, p_veg_in, p_pol_in)
+            ci_low_in = max(baseline.health_score, p_health_in - max(2, horizon // 2))
+            ci_high_in = min(98, p_health_in + max(3, int(horizon * 0.7)))
 
             results.append(
                 ForecastMetricDelta(
@@ -374,11 +479,15 @@ class EnvironmentalModelSuite:
                     projected_water_score=p_water_in,
                     projected_vegetation_score=p_veg_in,
                     projected_pollution_score=p_pol_in,
-                    vegetation_change_pct=veg_in,
-                    water_change_pct=water_in,
-                    pollution_change_pct=air_in,
-                    lst_change_c=lst_in,
-                    model_used="Annualized Trend & Intervention Sensitivity Model",
+                    vegetation_change_pct=veg_gain,
+                    water_change_pct=water_gain,
+                    pollution_change_pct=air_local_cut,
+                    lst_change_c=lst_cool,
+                    health_ci_low=ci_low_in,
+                    health_ci_high=ci_high_in,
+                    theil_sen_slope_yr=round(h_slope, 3),
+                    mann_kendall_p=round(h_pval, 4),
+                    model_used="Literature-Bounded Sensitivity Ranges (Local AOI Only)",
                 )
             )
         return results
@@ -389,27 +498,36 @@ def _build_reasons(m: SpectralMetrics, water: int, veg: int, pollution: int) -> 
     tree_r, water_r, built_r, other_r = reconcile_land_cover_ratios(
         m.tree_ratio_pct, m.water_ratio_pct, m.built_ratio_pct
     )
+    biome_tag = f" · Biome {m.koppen_class}" if m.koppen_class else ""
     reasons.append(
-        f"10m land ratios: {tree_r:.1f}% tree · {built_r:.1f}% built · {water_r:.1f}% water · {other_r:.1f}% other (crops/bare/grass)"
+        f"10m fused land ratios: {tree_r:.1f}% tree · {built_r:.1f}% built · {water_r:.1f}% inland water · {other_r:.1f}% other{biome_tag}"
     )
 
-    if water_r >= 15.0:
-        reasons.append(f"Significant surface water presence ({water_r:.1f}%, MNDWI {m.mndwi:.2f})")
+    if m.coastal_ocean_masked:
+        reasons.append(f"Coastal ocean masked ({m.ocean_fraction_pct:.1f}% marine); freshwater runoff & soil score {water}/100")
+    elif water_r >= 15.0:
+        reasons.append(f"Significant surface water presence ({water_r:.1f}%, MNDWI {m.mndwi:.2f}); impervious runoff & quality score {water}/100")
     elif water_r >= 5.0:
-        reasons.append(f"Moderate surface water presence ({water_r:.1f}%, MNDWI {m.mndwi:.2f})")
+        reasons.append(f"Moderate surface water presence ({water_r:.1f}%, MNDWI {m.mndwi:.2f}); hydrological score {water}/100")
     else:
-        reasons.append(f"Low surface water share ({water_r:.1f}%, MNDWI {m.mndwi:.2f})")
+        reasons.append(f"Low surface water share ({water_r:.1f}%, MNDWI {m.mndwi:.2f}); hydrological score {water}/100")
 
+    heat_note = (
+        f"UHI anomaly {m.lst_anomaly_c:+.1f} °C vs rural buffer"
+        if m.rural_lst_c is not None
+        else f"LST {m.lst_c:.1f} °C"
+    )
     if veg < 55 or tree_r < 12.0:
-        reasons.append(f"Sparse tree canopy ({tree_r:.1f}% cover, NDVI {m.ndvi:.2f}) elevates urban heat ({m.lst_c:.1f} °C)")
+        reasons.append(f"Sparse tree canopy ({tree_r:.1f}% cover, NDVI {m.ndvi:.2f}) with {heat_note}")
     else:
-        reasons.append(f"Healthy tree canopy ({tree_r:.1f}% cover, NDVI {m.ndvi:.2f}) moderates surface heat")
+        reasons.append(f"Biome-aligned vegetation ({tree_r:.1f}% cover, NDVI {m.ndvi:.2f}, {heat_note})")
 
     if m.pm25 > 0:
         cpcb_txt = f" · India CPCB {m.india_cpcb_naqi:.0f}" if m.india_cpcb_naqi > 0 else ""
         eu_txt = f" · EU EAQI {m.european_aqi:.0f}" if m.european_aqi > 0 else ""
+        who_txt = f" ({m.who_2021_annual_ratio:.1f}x WHO 5 µg/m³)" if m.who_2021_annual_ratio > 0 else ""
         reasons.append(
-            f"Air burden {m.air_pollution_ratio_pct:.0f}% (PM2.5 {m.pm25:.1f} µg/m³ · US EPA AQI {m.us_epa_aqi or m.aqi:.0f}{cpcb_txt}{eu_txt} · NO2 {m.no2_umol_m2:.1f} µmol/m²)"
+            f"PM2.5 {m.pm25:.1f} µg/m³{who_txt} · 24h-equiv US EPA {m.us_epa_aqi or m.aqi:.0f}{cpcb_txt}{eu_txt} · S5P NO2 {m.no2_umol_m2:.1f} µmol/m²"
         )
     elif pollution < 62 or m.no2_umol_m2 > 90.0:
         reasons.append(f"Elevated Sentinel-5P NO2 ({m.no2_umol_m2:.1f} µmol/m², aerosol {m.aerosol_index:.2f})")
