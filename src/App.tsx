@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import {
   Activity, AlertTriangle, ArrowRight, ArrowUpRight, Bell, Bookmark, Check,
-  ChevronDown, ChevronRight, CircleHelp, Compass, Database, Download, Droplets,
+  ChevronDown, ChevronRight, CircleHelp, Compass, Download, Droplets,
   Earth, ExternalLink, FileText, Gauge, Globe2, Layers2, Leaf, ListOrdered, LocateFixed, Map as MapIcon,
-  MapPin, Maximize2, Menu, Minimize2, Plus, Radio, RefreshCw, Satellite, Search, Settings2,
+  MapPin, Maximize2, Menu, Minimize2, Plus, Radio, RefreshCw, Satellite, Search,
   ShieldCheck, SlidersHorizontal, Sparkles, Wind, X,
 } from 'lucide-react'
 import 'maplibre-gl/dist/maplibre-gl.css'
@@ -786,7 +786,6 @@ function App() {
     'Priority rankings': 'Global and regional areas stored in PostgreSQL + PostGIS ranked by environmental stress.',
     'Compare locations': 'Compare two neighbourhoods or cities worldwide side by side.',
     Reports: 'Download a structured environmental snapshot or print-ready brief.',
-    Settings: 'Live diagnostics for FastAPI, PostgreSQL + PostGIS, Google Earth Engine, and ML models.',
   }
 
   const liveHotspotZones = useMemo<GeoJSONFeatureCollection | null>(() => {
@@ -834,8 +833,7 @@ function App() {
     page !== 'Overview' &&
     page !== 'Environmental map' &&
     page !== 'Explore' &&
-    page !== 'Live detection' &&
-    page !== 'Settings'
+    page !== 'Live detection'
   const title = page === 'Overview' ? 'Environmental overview' : page === 'Explore' ? 'Explore PlanetIQ' : page
 
   const metricCards = activeScores && activeMetrics
@@ -899,14 +897,11 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-spacer" />
-        <button className={`nav-item ${page === 'Settings' ? 'active' : ''}`} onClick={() => openPage('Settings')}>
-          <Settings2 size={16} /><span>System & Setup</span>
-        </button>
         <div className="sidebar-bottom">
           <div className="data-note">
             <span className={`pulse ${health?.status === 'ready' ? '' : 'warn-pulse'}`} />
             {health?.status === 'ready' ? 'GEE + POSTGIS LIVE' : 'SETUP REQUIRED'}
-            <div>{health?.status === 'ready' ? 'Sentinel · Landsat · S5P' : 'Open System & Setup'}</div>
+            <div>{health?.status === 'ready' ? 'Sentinel · Landsat · S5P' : 'Check backend status'}</div>
           </div>
         </div>
       </aside>
@@ -1029,7 +1024,7 @@ function App() {
                 {!health?.database.ready && 'PostgreSQL + PostGIS not connected. '}
                 {!health?.earth_engine.ready && 'Google Earth Engine not authenticated.'}
               </div>
-              <button className="button secondary" onClick={() => openPage('Settings')}>View setup guide</button>
+              <button className="button secondary" onClick={() => void refreshHealthAndRankings()}>Retry connection</button>
             </div>
           )}
 
@@ -2216,34 +2211,6 @@ function App() {
                   )}
                 </div>
               )}
-            </div>
-          )}
-
-          {page === 'Settings' && (
-            <div className="compare-panel">
-              <div className="trend-head">
-                <div><h2>System & Free Stack Diagnostics</h2><p>Live readiness of FastAPI, PostgreSQL + PostGIS, Google Earth Engine, and ML models</p></div>
-                <button className="button secondary" onClick={() => void refreshHealthAndRankings()}>
-                  <RefreshCw size={13} />Recheck status
-                </button>
-              </div>
-              <div className="setup-cards">
-                <div className="setup-card">
-                  <div className="setup-head"><Database size={16} /><b>PostgreSQL + PostGIS</b><span className={health?.database.ready ? 'status-ok' : 'status-bad'}>{health?.database.ready ? 'CONNECTED' : 'NOT READY'}</span></div>
-                  <p>{health?.database.detail}</p>
-                  <code>createdb planetiq &amp;&amp; psql -d planetiq -c "CREATE EXTENSION IF NOT EXISTS postgis;"</code>
-                </div>
-                <div className="setup-card">
-                  <div className="setup-head"><Satellite size={16} /><b>Google Earth Engine</b><span className={health?.earth_engine.ready ? 'status-ok' : 'status-bad'}>{health?.earth_engine.ready ? 'AUTHENTICATED' : 'NOT READY'}</span></div>
-                  <p>{health?.earth_engine.detail}</p>
-                  <code>d:\planetIQ\backend\.venv\Scripts\earthengine.exe authenticate</code>
-                </div>
-                <div className="setup-card">
-                  <div className="setup-head"><ShieldCheck size={16} /><b>Biome &amp; Trend Models</b><span className={health?.ml_models.ready ? 'status-ok' : 'status-bad'}>{health?.ml_models.ready ? 'READY' : 'OFFLINE'}</span></div>
-                  <p>{health?.ml_models.detail}</p>
-                  <code>d:\planetIQ\backend\.venv\Scripts\uvicorn.exe app.main:app --app-dir d:\planetIQ\backend --port 8000</code>
-                </div>
-              </div>
             </div>
           )}
 

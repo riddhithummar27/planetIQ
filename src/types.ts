@@ -13,7 +13,6 @@ export type Page =
   | 'Priority rankings'
   | 'Compare locations'
   | 'Reports'
-  | 'Settings'
 
 export type StressLevel = 'green' | 'yellow' | 'red'
 
