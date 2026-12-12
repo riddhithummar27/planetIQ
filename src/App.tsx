@@ -2247,7 +2247,7 @@ function App() {
 
           <footer className="footer">
             <span>PLANETIQ <i>·</i> UNDERSTAND OUR PLANET · PREDICT ITS FUTURE · PROTECT ITS ENVIRONMENT</span>
-            <span>React · MapLibre · OSM · GEE (S2/L8-9/S5P/GSW/ERA5) · Open-Meteo &amp; CAMS (CC BY 4.0) · OpenAQ v3 · PostGIS</span>
+            <span>Global Environmental Monitoring &amp; Insights</span>
           </footer>
         </section>
       </main>
