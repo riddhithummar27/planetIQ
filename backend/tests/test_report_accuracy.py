@@ -273,3 +273,116 @@ def test_global_multi_biome_calibration_ordering():
     assert rf_scores.stress_level == "green"
     assert rf_scores.health_score >= 75
     assert rf_scores.water_score >= 70
+
+
+def test_pdf_dossier_generation_with_charts_and_research(monkeypatch):
+    from app.schemas import (
+        AnalysisResponse,
+        ComponentScores,
+        GeoJSONFeature,
+        GeoJSONFeatureCollection,
+        HistoricalPoint,
+        OsmContext,
+        RecommendationItem,
+        ZoneProperties,
+    )
+    from app.services import pdf_report_service
+    from app.services.policy_research_service import PolicyArticle, PolicyResearchSummary
+    from app.services.scoring_engine import PlanetIQReportData
+
+    # Avoid slow external tile downloads during unit tests
+    monkeypatch.setattr(pdf_report_service, "_fetch_satellite_mosaic", lambda *a, **kw: None)
+
+    metrics = SpectralMetrics(
+        ndvi=0.204, evi=0.127, ndwi=-0.212, mndwi=-0.196, lst_c=33.1,
+        no2_umol_m2=68.2, so2_umol_m2=12.4, co_mmol_m2=31.0, aerosol_index=0.65,
+        urban_fraction=0.655, tree_ratio_pct=9.6, water_ratio_pct=21.2, built_ratio_pct=65.5,
+        other_ratio_pct=3.7, pm25=59.7, pm10=92.0, aqi=154.0, us_epa_aqi=154.0,
+        india_cpcb_naqi=100.0, european_aqi=88.0,
+    )
+    scores = ComponentScores(
+        health_score=38, stress_level="red", stress_label="High environmental stress",
+        water_score=47, vegetation_score=31, pollution_score=36,
+    )
+    grid = build_zone_grid(21.2147, 72.8887, radius_km=1.0, grid_size=5)
+    features = []
+    for idx, row in grid.iterrows():
+        coords = list(row.geometry.exterior.coords)
+        features.append(
+            GeoJSONFeature(
+                geometry={"type": "Polygon", "coordinates": [[[x, y] for x, y in coords]]},
+                properties=ZoneProperties(
+                    id=int(idx), zone_name=row["zone_name"], area_sq_km=0.16,
+                    health_score=38, stress_level="red", stress_label="High environmental stress",
+                    water_score=47, vegetation_score=31, pollution_score=36,
+                    metrics=metrics, reasons=["High built-up share"],
+                ),
+            )
+        )
+
+    history = [
+        HistoricalPoint(
+            year=yr, ndvi=0.20 + 0.01 * (2025 - yr), evi=0.13, ndwi=-0.21, mndwi=-0.20,
+            lst_c=33.1, no2_umol_m2=60.0 + (yr - 2020) * 1.6, so2_umol_m2=10.0, co_mmol_m2=30.0,
+            aerosol_index=0.6, urban_fraction=0.65, tree_ratio_pct=9.6, water_ratio_pct=21.2,
+            built_ratio_pct=65.5, other_ratio_pct=3.7, water_score=47, vegetation_score=31,
+            pollution_score=36, health_score=38,
+        )
+        for yr in range(2020, 2026)
+    ]
+    analysis = AnalysisResponse(
+        location_id=1, name="Yogi Chowk, Surat",
+        display_name="Yogi Chowk, Surat, Gujarat, India", country="India",
+        lat=21.2147, lon=72.8887, radius_km=1.0, observed_year=2025,
+        scores=scores, metrics=metrics, reasons=["Sparse canopy"],
+        osm_context=OsmContext(water_features=2, green_features=3, major_roads=14, buildings_sampled=210),
+        zones=GeoJSONFeatureCollection(features=features),
+        history=history,
+        recommendations=[
+            RecommendationItem(
+                category="Vegetation", priority="HIGH", title="Expand urban shade canopy",
+                reason="Low tree canopy 9.6%", action="Plant native Neem & Peepal trees",
+                intended_benefit="Lower LST heat by 1.5 C",
+            )
+        ],
+        alerts=[],
+    )
+    report = PlanetIQReportData(
+        location_name=analysis.display_name, latitude=analysis.lat, longitude=analysis.lon,
+        aoi_radius_km=1.0, observed_year=2025,
+        land_ratios=LandRatios(tree_pct=9.6, water_pct=21.2, built_up_pct=65.5, other_pct=3.7),
+        ndwi=-0.212, mndwi=-0.196, ndvi=0.204, evi=0.127, lst_c=33.1, pm25_ug_m3=59.7,
+        no2_umol_m2=68.2, water_score=47, vegetation_score=31, pollution_score=36,
+        history=[
+            HistoricalYearRecord(
+                year=h.year, health_score=h.health_score, ndvi=h.ndvi, mndwi=h.mndwi,
+                tree_pct=h.tree_ratio_pct, water_pct=h.water_ratio_pct, lst_c=h.lst_c, no2_umol_m2=h.no2_umol_m2,
+            )
+            for h in history
+        ],
+    )
+    forecasts = model_suite.forecast(metrics, history, scores)
+    policy = PolicyResearchSummary(
+        location_name="Yogi Chowk, Surat", region_query="Surat India", total_sources_analyzed=2,
+        schemes_found=1, blogs_found=0, research_papers_found=1, risk_signals_found=0,
+        policy_momentum_score=42.5, domain_coverage={"Air": 1, "Vegetation": 1},
+        synthesis=["NCAP clean air monitoring active alongside urban forestry research."],
+        articles=[
+            PolicyArticle(
+                title="National Clean Air Programme (NCAP) Surat Action Plan", source="MoEFCC India",
+                url="https://example.org/ncap", published_date="2025", category="government_scheme",
+                domain_tag="Air", signal_type="upcoming_scheme", summary_note="Clean air particulate mitigation",
+            ),
+            PolicyArticle(
+                title="Urban Heat Island Mitigation via Native Canopy in Western India", source="OpenAlex (84 citations)",
+                url="https://doi.org/10.1000/test", published_date="2024", category="scientific_research",
+                domain_tag="Vegetation", signal_type="research_insight", summary_note="Peer-reviewed cooling evidence",
+            ),
+        ],
+    )
+    pdf_bytes = pdf_report_service.build_environmental_pdf(
+        analysis=analysis, report=report, forecasts=forecasts, policy_research=policy
+    )
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert len(pdf_bytes) > 50_000
+    assert pdf_bytes.count(b"/Type /Page") >= 4

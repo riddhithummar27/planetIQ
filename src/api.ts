@@ -75,8 +75,8 @@ export function compareLocations(locationA: string, locationB: string): Promise<
   )
 }
 
-export function exportReportUrl(locationName: string): string {
-  return `${API_BASE}/api/reports/export?location_name=${encodeURIComponent(locationName)}`
+export function exportReportUrl(locationName: string, format: 'pdf' | 'txt' = 'pdf'): string {
+  return `${API_BASE}/api/reports/export?location_name=${encodeURIComponent(locationName)}&format=${format}`
 }
 
 export function scanLiveDetection(payload: {

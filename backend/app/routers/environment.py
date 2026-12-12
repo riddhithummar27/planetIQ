@@ -1,7 +1,9 @@
 """FastAPI endpoints for PlanetIQ environmental intelligence."""
 import asyncio
+import re
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy.orm import Session
 from app.db.database import check_db_health, get_db, init_postgis_schema
 from app.db.repository import (
@@ -52,6 +54,7 @@ from app.services.ml_models import (
     reconcile_land_cover_ratios,
 )
 from app.services.osm_service import fetch_osm_context, reverse_geocode, search_locations
+from app.services.pdf_report_service import build_environmental_pdf
 from app.services.policy_research_service import research_policies_and_blogs
 from app.services.recommendations import detect_alerts, generate_recommendations
 from app.services.scoring_engine import (
@@ -343,12 +346,13 @@ def compare_locations(
     )
 
 
-@router.get("/reports/export", response_class=PlainTextResponse)
-def export_report(
+@router.get("/reports/export")
+async def export_report(
     location_name: str = Query(..., min_length=1),
+    format: Literal["pdf", "txt"] = Query(default="pdf"),
     db: Session = Depends(get_db),
-) -> PlainTextResponse:
-    """Export a downloadable environmental intelligence report for a persisted location."""
+) -> Response:
+    """Export a downloadable PDF dossier (or plain text brief) with charts, maps, and web research."""
     _require_db()
     loc = get_location_by_name(db, location_name)
     if loc is None:
@@ -407,10 +411,41 @@ def export_report(
             if f.horizon_years in (2, 5, 10)
         ],
     )
-    rec_lines = [f"[{r.priority} - {r.category}] {r.title}: {r.action}" for r in a.recommendations]
-    return PlainTextResponse(
-        content=validated_report.render_report(recommendations=rec_lines),
-        headers={"Content-Disposition": f'attachment; filename="planetiq-{a.name.lower().replace(" ", "-")}.txt"'},
+    safe_slug = re.sub(r"[^a-z0-9-]+", "-", a.name.lower()).strip("-") or "report"
+    if format == "txt":
+        rec_lines = [f"[{r.priority} - {r.category}] {r.title}: {r.action}" for r in a.recommendations]
+        return PlainTextResponse(
+            content=validated_report.render_report(recommendations=rec_lines),
+            headers={"Content-Disposition": f'attachment; filename="planetiq-{safe_slug}.txt"'},
+        )
+
+    policy_research = None
+    try:
+        policy_research = await asyncio.wait_for(
+            research_policies_and_blogs(
+                location_name=a.name,
+                display_name=a.display_name,
+                country=a.country,
+                water_score=a.scores.water_score,
+                vegetation_score=a.scores.vegetation_score,
+                pollution_score=a.scores.pollution_score,
+            ),
+            timeout=10.0,
+        )
+    except Exception:  # noqa: BLE001
+        policy_research = None
+
+    pdf_bytes = await asyncio.to_thread(
+        build_environmental_pdf,
+        analysis=a,
+        report=validated_report,
+        forecasts=forecasts,
+        policy_research=policy_research,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="planetiq-{safe_slug}.pdf"'},
     )
 
 

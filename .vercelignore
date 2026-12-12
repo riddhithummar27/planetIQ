@@ -3,6 +3,7 @@ dist/
 .postgres/
 .tools/
 .npm-cache/
+.pip-cache/
 .vercel/
 .env*
 backend/.venv/

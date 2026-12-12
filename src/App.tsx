@@ -1059,9 +1059,9 @@ function App() {
               </button>
               <button
                 className="button primary"
-                onClick={() => (analysis ? window.open(exportReportUrl(analysis.name), '_blank') : openPage('Environmental map'))}
+                onClick={() => (analysis ? window.open(exportReportUrl(analysis.name, 'pdf'), '_blank') : openPage('Environmental map'))}
               >
-                <span>{analysis ? 'Download report' : 'Explore map'}</span>
+                <span>{analysis ? 'Download PDF report' : 'Explore map'}</span>
                 <ArrowRight size={15} />
               </button>
             </div>
@@ -2056,14 +2056,17 @@ function App() {
                       <div>
                         <FileText size={19} />
                         <div>
-                          <b>Environmental intelligence report ({analysis.name})</b>
-                          <small>Includes Health Score, GEE spectral indices, historical years, XGBoost forecasts, and recommendations</small>
+                          <b>Environmental intelligence PDF dossier ({analysis.name})</b>
+                          <small>Publication PDF with satellite AOI stress map, charts, GEE spectral indices, 2020–2025 trends, 2/5/10y forecasts, and peer-reviewed policy research</small>
                         </div>
                       </div>
                       <div className="report-buttons">
                         <button className="button secondary" onClick={() => window.print()}>Print preview</button>
-                        <a className="button primary" href={exportReportUrl(analysis.name)} download>
-                          <Download size={15} />Download report
+                        <a className="button secondary" href={exportReportUrl(analysis.name, 'txt')} download>
+                          TXT brief
+                        </a>
+                        <a className="button primary" href={exportReportUrl(analysis.name, 'pdf')} download>
+                          <Download size={15} />Download PDF report
                         </a>
                       </div>
                     </div>
