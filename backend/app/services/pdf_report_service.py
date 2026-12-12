@@ -906,14 +906,14 @@ def build_environmental_pdf(
         for art in policy_research.articles:
             buckets.setdefault(art.category, []).append(art)
         curated: list[Any] = []
-        for cat_key, quota in (("scientific_research", 4), ("government_scheme", 3), ("environmental_blog", 2), ("local_news", 2)):
+        for cat_key, quota in (("scientific_research", 3), ("government_scheme", 3), ("environmental_blog", 1), ("local_news", 1)):
             curated.extend(buckets.get(cat_key, [])[:quota])
-        if len(curated) < 10:
+        if len(curated) < 8:
             seen_u = {id(x) for x in curated}
             for art in policy_research.articles:
                 if id(art) not in seen_u:
                     curated.append(art)
-                if len(curated) >= 10:
+                if len(curated) >= 8:
                     break
 
         res_rows: list[Any] = [[
@@ -944,8 +944,8 @@ def build_environmental_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
                 ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
             ])
         )
         story.append(r_tbl)
@@ -957,7 +957,7 @@ def build_environmental_pdf(
             )
         )
 
-    story.append(Spacer(1, 7))
+    story.append(Spacer(1, 4))
     story.append(Paragraph("Data Provenance, Confidence Tiers & Methodology", st_h2))
     pillars = (prov.get("pillar_confidence") or {}) if isinstance(prov, dict) else {}
     oaq_extra = (
@@ -978,13 +978,13 @@ def build_environmental_pdf(
             ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
             ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
-            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
             ("LEFTPADDING", (0, 0), (-1, -1), 5),
         ])
     )
     story.append(prov_tbl)
-    story.append(Spacer(1, 5))
+    story.append(Spacer(1, 3))
 
     method_notes = [
         "<b>Vegetation &amp; Biome Normalization:</b> Sentinel-2 SR masked with Cloud Score+ (cs_cdf &gt;= 0.60) &amp; fused with ESA WorldCover v200; scored vs. 1 km Köppen-Geiger &amp; RESOLVE 2017 biome quantiles and rural buffer ΔLST.",
