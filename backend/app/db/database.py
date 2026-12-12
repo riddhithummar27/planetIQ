@@ -54,13 +54,8 @@ def init_postgis_schema() -> tuple[bool, str]:
     try:
         from app.db import models  # noqa: F401
 
-        with engine.begin() as conn:
-            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
-        Base.metadata.create_all(bind=engine)
-        with engine.begin() as conn:
-            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
-            existing_cols = {
+        with engine.connect() as conn:
+            obs_cols = {
                 row[0]
                 for row in conn.execute(
                     text(
@@ -69,8 +64,20 @@ def init_postgis_schema() -> tuple[bool, str]:
                     )
                 )
             }
-            for col in ("tree_ratio_pct", "water_ratio_pct", "built_ratio_pct", "air_temp_c", "rainfall_mm"):
-                if col not in existing_cols:
+            loc_exists = conn.execute(text("SELECT to_regclass('public.locations')")).scalar()
+        required_cols = {"tree_ratio_pct", "water_ratio_pct", "built_ratio_pct", "air_temp_c", "rainfall_mm"}
+        if loc_exists and required_cols.issubset(obs_cols):
+            _schema_initialized = True
+            return True, "PostGIS schema initialized"
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+        Base.metadata.create_all(bind=engine)
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+            for col in required_cols:
+                if col not in obs_cols:
                     conn.execute(text(f"ALTER TABLE observations ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION DEFAULT 0.0"))
         _schema_initialized = True
         return True, "PostGIS schema initialized"

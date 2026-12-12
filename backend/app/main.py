@@ -6,14 +6,12 @@ from app.config import settings
 from app.db.database import init_postgis_schema
 from app.routers.environment import router as environment_router
 from app.routers.scientific import router as scientific_router
-from app.services.gee_service import initialize_gee
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Attempt PostGIS schema & GEE initialization without failing startup if user hasn't configured them yet."""
+    """Verify PostGIS schema on startup; Earth Engine initializes lazily on first satellite/health request."""
     init_postgis_schema()
-    initialize_gee()
     yield
 
 

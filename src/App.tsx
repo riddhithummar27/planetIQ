@@ -312,43 +312,68 @@ function App() {
   }
 
   const refreshHealthAndRankings = async () => {
-    try {
-      const h = await fetchHealth()
-      setHealth(h)
-      if (h.database.ready) {
-        const [ranks, feed] = await Promise.all([fetchRankings(), fetchLiveFeed()])
-        setRankings(ranks)
-        setLiveFeed(feed)
-        if (ranks.length >= 2 && !compareA && !compareB) {
-          setCompareA(ranks[0].name)
-          setCompareB(ranks[1].name)
-        }
-        const savedLocal = loadSavedLocation()
-        const targetToRestore = savedLocal
-          ? savedLocal
-          : ranks.length > 0
-            ? {
-                name: ranks[0].name,
-                display_name: ranks[0].display_name,
-                lat: ranks[0].lat,
-                lon: ranks[0].lon,
-              }
-            : null
-        if (targetToRestore) {
-          setHasSelectedLocation(true)
-          setCenter([targetToRestore.lon, targetToRestore.lat])
-          setActivePlace(targetToRestore)
-          saveLocationLocally(targetToRestore)
-          void runAnalysis(targetToRestore)
+    let h: HealthResponse | null = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        h = await fetchHealth()
+        break
+      } catch {
+        if (attempt === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1500))
         }
       }
-    } catch (err) {
+    }
+    if (!h) {
+      const offlineHint =
+        window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+          ? 'Start PostgreSQL + FastAPI backend (run start_planetiq.ps1) on port 8000'
+          : 'Cloud backend API is waking up or temporarily unreachable. Click Recheck status.'
       setHealth({
         status: 'offline',
-        database: { ready: false, detail: 'Backend API unreachable on port 8000' },
-        earth_engine: { ready: false, detail: 'Start FastAPI backend to check Google Earth Engine' },
+        database: { ready: false, detail: offlineHint },
+        earth_engine: { ready: false, detail: offlineHint },
         ml_models: { ready: false, detail: 'Backend offline' },
       })
+      return
+    }
+    setHealth(h)
+    if (h.database.ready) {
+      let ranks: RankingItem[] = []
+      let feed: AlertItem[] = []
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          ;[ranks, feed] = await Promise.all([fetchRankings(), fetchLiveFeed()])
+          break
+        } catch {
+          if (attempt === 0) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1200))
+          }
+        }
+      }
+      setRankings(ranks)
+      setLiveFeed(feed)
+      if (ranks.length >= 2 && !compareA && !compareB) {
+        setCompareA(ranks[0].name)
+        setCompareB(ranks[1].name)
+      }
+      const savedLocal = loadSavedLocation()
+      const targetToRestore = savedLocal
+        ? savedLocal
+        : ranks.length > 0
+          ? {
+              name: ranks[0].name,
+              display_name: ranks[0].display_name,
+              lat: ranks[0].lat,
+              lon: ranks[0].lon,
+            }
+          : null
+      if (targetToRestore) {
+        setHasSelectedLocation(true)
+        setCenter([targetToRestore.lon, targetToRestore.lat])
+        setActivePlace(targetToRestore)
+        saveLocationLocally(targetToRestore)
+        void runAnalysis(targetToRestore)
+      }
     }
   }
 
@@ -839,7 +864,10 @@ function App() {
       ]
     : []
 
-  const needsSetup = health && (!health.database.ready || !health.earth_engine.ready)
+  const isBackendOffline = health?.status === 'offline'
+  const needsSetup = Boolean(
+    health && health.status !== 'offline' && (!health.database.ready || !health.earth_engine.ready),
+  )
 
   return (
     <div className="app-shell">
@@ -983,13 +1011,23 @@ function App() {
         </header>
 
         <section className="content">
+          {isBackendOffline && page !== 'Explore' && (
+            <div className="setup-banner">
+              <AlertTriangle size={16} />
+              <div>
+                <b>Backend API unreachable:</b> {health?.database.detail}
+              </div>
+              <button className="button secondary" onClick={() => void refreshHealthAndRankings()}>Retry connection</button>
+            </div>
+          )}
+
           {needsSetup && page !== 'Explore' && (
             <div className="setup-banner">
               <AlertTriangle size={16} />
               <div>
                 <b>Local setup needed for live satellite & spatial persistence:</b>{' '}
-                {!health.database.ready && 'PostgreSQL + PostGIS not connected. '}
-                {!health.earth_engine.ready && 'Google Earth Engine not authenticated.'}
+                {!health?.database.ready && 'PostgreSQL + PostGIS not connected. '}
+                {!health?.earth_engine.ready && 'Google Earth Engine not authenticated.'}
               </div>
               <button className="button secondary" onClick={() => openPage('Settings')}>View setup guide</button>
             </div>
