@@ -290,10 +290,10 @@ def _render_satellite_aoi_map(analysis: AnalysisResponse) -> io.BytesIO:
 
 def _render_land_and_aqi_chart(report: PlanetIQReportData) -> io.BytesIO:
     """Create dual visual: 10m Dynamic World land composition & multi-scale AQI comparison."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.2, 2.75), dpi=230)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.4, 2.85), dpi=230, gridspec_kw={"width_ratios": [1.05, 1.0], "wspace": 0.30})
     fig.patch.set_facecolor("#ffffff")
 
-    labels = ["Tree Canopy", "Surface Water", "Built-up Urban", "Crops / Bare / Grass"]
+    labels = ["Tree Canopy", "Surface Water", "Built-up Urban", "Crops / Bare"]
     vals = [
         report.land_ratios.tree_pct,
         report.land_ratios.water_pct,
@@ -302,47 +302,47 @@ def _render_land_and_aqi_chart(report: PlanetIQReportData) -> io.BytesIO:
     ]
     palette = ["#10b981", "#0284c7", "#64748b", "#d97706"]
     y_pos = list(range(len(labels)))[::-1]
-    bars = ax1.barh(y_pos, vals, color=palette, height=0.56, edgecolor="none")
+    bars = ax1.barh(y_pos, vals, color=palette, height=0.54, edgecolor="none")
     ax1.set_yticks(y_pos)
-    ax1.set_yticklabels(labels, fontsize=7.8, color="#1e293b")
-    ax1.set_xlim(0, 108)
-    ax1.set_xlabel("Share of AOI (%)", fontsize=7.5, color="#475569")
-    ax1.set_title("10m Dynamic World Land Cover (Sum = 100%)", fontsize=8.5, fontweight="bold", color="#0f172a")
+    ax1.set_yticklabels(labels, fontsize=7.6, color="#1e293b")
+    ax1.set_xlim(0, 114)
+    ax1.set_xlabel("Share of AOI (%)", fontsize=7.4, color="#475569")
+    ax1.set_title("10m Dynamic World Land Cover (Sum = 100%)", fontsize=8.3, fontweight="bold", color="#0f172a", pad=7)
     ax1.grid(axis="x", linestyle=":", alpha=0.55, color="#cbd5e1")
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     for bar, v in zip(bars, vals):
-        ax1.text(min(v + 1.8, 96), bar.get_y() + bar.get_height() / 2, f"{v:.1f}%", va="center", fontsize=7.5, fontweight="bold", color="#0f172a")
+        ax1.text(min(v + 2.0, 99), bar.get_y() + bar.get_height() / 2, f"{v:.1f}%", va="center", fontsize=7.4, fontweight="bold", color="#0f172a")
 
-    sub_labels = ["Water\nScore", "Vegetation\nScore", "Pollution\nScore", "Overall\nHealth"]
+    sub_labels = ["Water", "Vegetation", "Pollution", "Overall"]
     sub_vals = [report.water_score, report.vegetation_score, report.pollution_score, report.overall_health_score]
     sub_colors = [
         "#10b981" if v >= 70 else ("#f59e0b" if v >= 40 else "#ef4444")
         for v in sub_vals
     ]
     x_pos = list(range(len(sub_labels)))
-    vbars = ax2.bar(x_pos, sub_vals, color=sub_colors, width=0.52)
+    vbars = ax2.bar(x_pos, sub_vals, color=sub_colors, width=0.50)
     ax2.axhspan(70, 100, color="#10b981", alpha=0.07)
     ax2.axhspan(40, 70, color="#f59e0b", alpha=0.07)
     ax2.axhspan(0, 40, color="#ef4444", alpha=0.07)
     ax2.set_xticks(x_pos)
-    ax2.set_xticklabels(sub_labels, fontsize=7.4, color="#1e293b")
-    ax2.set_ylim(0, 112)
-    ax2.set_ylabel("Health Index (0–100)", fontsize=7.5, color="#475569")
+    ax2.set_xticklabels(sub_labels, fontsize=7.5, color="#1e293b")
+    ax2.set_ylim(0, 114)
+    ax2.set_ylabel("Health Index (0–100)", fontsize=7.4, color="#475569")
     ax2.set_title(
-        f"Component Scores · EPA {report.us_epa_aqi} | CPCB {report.india_cpcb_naqi} | EEA {report.eu_eaqi}",
-        fontsize=8.3,
+        f"Scores · EPA {report.us_epa_aqi} | CPCB {report.india_cpcb_naqi} | EEA {report.eu_eaqi}",
+        fontsize=8.2,
         fontweight="bold",
         color="#0f172a",
+        pad=7,
     )
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
     for bar, v in zip(vbars, sub_vals):
         ax2.text(bar.get_x() + bar.get_width() / 2, v + 2.5, f"{v}", ha="center", fontsize=8.0, fontweight="bold", color="#0f172a")
 
-    plt.tight_layout(pad=1.2)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=230)
+    fig.savefig(buf, format="png", dpi=230, bbox_inches="tight", pad_inches=0.08)
     plt.close(fig)
     buf.seek(0)
     return buf
@@ -536,7 +536,9 @@ def build_environmental_pdf(
     st_h3 = ParagraphStyle("PIQH3", fontName="PIQ-SansBold", fontSize=9.5, textColor=SLATE_DARK, leading=13, spaceBefore=4, spaceAfter=3)
     st_body = ParagraphStyle("PIQBody", parent=styles["Normal"], fontName="PIQ-Sans", fontSize=8.6, textColor=SLATE_DARK, leading=12.5)
     st_small = ParagraphStyle("PIQSmall", fontName="PIQ-Sans", fontSize=7.6, textColor=SLATE, leading=10.8)
-    st_mono = ParagraphStyle("PIQMono", fontName="PIQ-Mono", fontSize=7.5, textColor=SLATE_DARK, leading=10.5)
+    st_tbl_hdr = ParagraphStyle("PIQTblHdr", fontName="PIQ-SansBold", fontSize=7.4, textColor=WHITE, leading=9.5)
+    st_tbl_hdr_c = ParagraphStyle("PIQTblHdrC", fontName="PIQ-SansBold", fontSize=7.3, textColor=WHITE, leading=9.5, alignment=1)
+    st_tbl_cell = ParagraphStyle("PIQTblCell", fontName="PIQ-Sans", fontSize=7.4, textColor=SLATE_DARK, leading=9.8)
     st_link = ParagraphStyle("PIQLink", fontName="PIQ-Sans", fontSize=7.8, textColor=BLUE, leading=10.5)
 
     stress_fg, stress_bg, _ = _stress_palette(analysis.scores.stress_level)
@@ -698,31 +700,41 @@ def build_environmental_pdf(
     story.append(Spacer(1, 4))
 
     m = analysis.metrics
-    telemetry_rows = [
-        ["Domain", "Indicator / Metric", "Observed Value", "Sensor / Dataset Reference"],
-        ["Vegetation", "NDVI / EVI", f"{m.ndvi:.4f} / {m.evi:.4f}", "Sentinel-2 L2A (B8, B4, B2)"],
-        ["Vegetation", "10m Tree Canopy Share", f"{report.land_ratios.tree_pct:.1f}%", "Google Dynamic World V1 (10m)"],
-        ["Hydrology", "NDWI / MNDWI", f"{m.ndwi:.4f} / {m.mndwi:.4f}", "Sentinel-2 L2A (B3, B8, B11)"],
-        ["Hydrology", "Surface Water / Soil Wetness", f"{report.land_ratios.water_pct:.1f}% / {m.soil_wetness_index if m.soil_wetness_index is not None else 'N/A'}", "Dynamic World 10m + NASA POWER"],
-        ["Thermal", "Land Surface Temperature (LST)", f"{m.lst_c:.2f} °C", "Landsat 8/9 Collection 2 Thermal"],
-        ["Urban", "Built-up Impervious Share", f"{report.land_ratios.built_up_pct:.1f}%", "Google Dynamic World V1 (10m)"],
-        ["Air Quality", "Particulate PM2.5 / PM10", f"{m.pm25:.1f} / {m.pm10:.1f} µg/m³", _esc(m.aqi_source)],
-        ["Air Quality", "Multi-Scale AQI Indices", f"US EPA {report.us_epa_aqi} · CPCB {report.india_cpcb_naqi} · EU EAQI {report.eu_eaqi}", "Piecewise-linear EPA / CPCB / EEA"],
-        ["Atmosphere", "NO₂ / SO₂ / CO / Aerosol", f"{m.no2_umol_m2:.1f} / {m.so2_umol_m2:.1f} µmol/m² · {m.co_mmol_m2:.1f} mmol/m² · AI {m.aerosol_index:.2f}", "Sentinel-5P TROPOMI Columns"],
+    raw_telemetry = [
+        ("Vegetation", "NDVI / EVI", f"{m.ndvi:.4f} / {m.evi:.4f}", "Sentinel-2 L2A (B8, B4, B2)"),
+        ("Vegetation", "10m Tree Canopy Share", f"{report.land_ratios.tree_pct:.1f}%", "Google Dynamic World V1 (10m)"),
+        ("Hydrology", "NDWI / MNDWI", f"{m.ndwi:.4f} / {m.mndwi:.4f}", "Sentinel-2 L2A (B3, B8, B11)"),
+        ("Hydrology", "Water / Soil Wetness", f"{report.land_ratios.water_pct:.1f}% / {m.soil_wetness_index if m.soil_wetness_index is not None else 'N/A'}", "Dynamic World 10m + NASA POWER"),
+        ("Thermal", "Land Surface Temp (LST)", f"{m.lst_c:.2f} °C", "Landsat 8/9 Collection 2 Thermal"),
+        ("Urban", "Built-up Impervious Share", f"{report.land_ratios.built_up_pct:.1f}%", "Google Dynamic World V1 (10m)"),
+        ("Air Quality", "Particulate PM2.5 / PM10", f"{m.pm25:.1f} / {m.pm10:.1f} µg/m³", m.aqi_source),
+        ("Air Quality", "Multi-Scale AQI Indices", f"EPA {report.us_epa_aqi} · CPCB {report.india_cpcb_naqi} · EEA {report.eu_eaqi}", "Piecewise-linear EPA / CPCB / EEA"),
+        ("Atmosphere", "NO₂ / SO₂ / CO / Aerosol", f"{m.no2_umol_m2:.1f} / {m.so2_umol_m2:.1f} µmol/m² · {m.co_mmol_m2:.1f} mmol/m² · AI {m.aerosol_index:.2f}", "Sentinel-5P TROPOMI Columns"),
     ]
-    t_tbl = Table(telemetry_rows, colWidths=[23 * mm, 48 * mm, 56 * mm, usable_w - 127 * mm])
+    telemetry_rows: list[Any] = [[
+        Paragraph("Domain", st_tbl_hdr),
+        Paragraph("Indicator / Metric", st_tbl_hdr),
+        Paragraph("Observed Value", st_tbl_hdr),
+        Paragraph("Sensor / Dataset Reference", st_tbl_hdr),
+    ]]
+    for dom, ind, val_s, ref_s in raw_telemetry:
+        telemetry_rows.append([
+            Paragraph(f"<b>{_esc(dom)}</b>", st_tbl_cell),
+            Paragraph(_esc(ind), st_tbl_cell),
+            Paragraph(_esc(val_s), st_tbl_cell),
+            Paragraph(_esc(ref_s), st_tbl_cell),
+        ])
+    t_tbl = Table(telemetry_rows, colWidths=[22 * mm, 42 * mm, 64 * mm, usable_w - 128 * mm])
     t_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
-            ("TEXTCOLOR", (0, 0), (-1, 0), WHITE),
-            ("FONTNAME", (0, 0), (-1, 0), "PIQ-SansBold"),
-            ("FONTNAME", (0, 1), (-1, -1), "PIQ-Sans"),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
             ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
         ])
     )
     story.append(t_tbl)
@@ -740,7 +752,16 @@ def build_environmental_pdf(
     story.append(Image(hist_buf, width=usable_w, height=58 * mm))
     story.append(Spacer(1, 5))
 
-    hist_rows = [["Year", "Health Score", "NDVI", "MNDWI", "Tree %", "Water %", "LST (°C)", "S5P NO₂ (µmol/m²)"]]
+    hist_rows: list[Any] = [[
+        Paragraph("Year", st_tbl_hdr_c),
+        Paragraph("Health", st_tbl_hdr_c),
+        Paragraph("NDVI", st_tbl_hdr_c),
+        Paragraph("MNDWI", st_tbl_hdr_c),
+        Paragraph("Tree %", st_tbl_hdr_c),
+        Paragraph("Water %", st_tbl_hdr_c),
+        Paragraph("LST (°C)", st_tbl_hdr_c),
+        Paragraph("NO₂ (µmol/m²)", st_tbl_hdr_c),
+    ]]
     for r in sorted(report.history, key=lambda x: x.year):
         hist_rows.append([
             str(r.year),
@@ -752,14 +773,13 @@ def build_environmental_pdf(
             f"{r.lst_c:.1f} °C",
             f"{r.no2_umol_m2:.1f}",
         ])
-    h_tbl = Table(hist_rows, colWidths=[usable_w / 8] * 8)
+    h_tbl = Table(hist_rows, colWidths=[16 * mm, 19 * mm, 19 * mm, 21 * mm, 19 * mm, 20 * mm, 24 * mm, usable_w - 138 * mm])
     h_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-            ("TEXTCOLOR", (0, 0), (-1, 0), WHITE),
-            ("FONTNAME", (0, 0), (-1, 0), "PIQ-SansBold"),
             ("FONTNAME", (0, 1), (-1, -1), "PIQ-Mono"),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+            ("FONTSIZE", (0, 1), (-1, -1), 7.5),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE_ALT]),
             ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
@@ -784,31 +804,39 @@ def build_environmental_pdf(
     story.append(Image(fore_buf, width=usable_w, height=57 * mm))
     story.append(Spacer(1, 5))
 
-    proj_rows = [["Horizon", "Scenario Path", "Projected Health", "Vegetation Δ", "Water Δ", "Air Burden Δ", "Model Basis"]]
+    proj_rows: list[Any] = [[
+        Paragraph("Horizon", st_tbl_hdr),
+        Paragraph("Scenario Path", st_tbl_hdr),
+        Paragraph("Health", st_tbl_hdr_c),
+        Paragraph("Veg Δ", st_tbl_hdr_c),
+        Paragraph("Water Δ", st_tbl_hdr_c),
+        Paragraph("Air Δ", st_tbl_hdr_c),
+        Paragraph("Model Basis", st_tbl_hdr),
+    ]]
     for p in report.projections:
         f_match = next((f for f in forecasts if f.horizon_years == p.horizon_years and f.scenario == p.scenario), None)
         scen_label = "Sustainable Intervention" if p.scenario == "sustainable_intervention" else "No Action (Baseline Drift)"
+        model_label = f_match.model_used if f_match else "Annualized Sensitivity Model"
         proj_rows.append([
-            f"+{p.horizon_years} Years",
-            scen_label,
-            f"{p.health_score}/100",
-            f"{p.veg_delta_pct:+.1f}%",
-            f"{p.water_delta_pct:+.1f}%",
-            f"{p.air_delta_pct:+.1f}%",
-            f_match.model_used[:30] if f_match else "Annualized Sensitivity",
+            Paragraph(f"<b>+{p.horizon_years} Yr</b>", st_tbl_cell),
+            Paragraph(_esc(scen_label), st_tbl_cell),
+            Paragraph(f"<b>{p.health_score}/100</b>", st_tbl_cell),
+            Paragraph(f"{p.veg_delta_pct:+.1f}%", st_tbl_cell),
+            Paragraph(f"{p.water_delta_pct:+.1f}%", st_tbl_cell),
+            Paragraph(f"{p.air_delta_pct:+.1f}%", st_tbl_cell),
+            Paragraph(_esc(model_label), st_small),
         ])
-    p_tbl = Table(proj_rows, colWidths=[18 * mm, 41 * mm, 24 * mm, 21 * mm, 19 * mm, 21 * mm, usable_w - 144 * mm])
+    p_tbl = Table(proj_rows, colWidths=[16 * mm, 38 * mm, 16 * mm, 16 * mm, 17 * mm, 16 * mm, usable_w - 119 * mm])
     p_tbl.setStyle(
         TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), SLATE_DARK),
-            ("TEXTCOLOR", (0, 0), (-1, 0), WHITE),
-            ("FONTNAME", (0, 0), (-1, 0), "PIQ-SansBold"),
-            ("FONTNAME", (0, 1), (-1, -1), "PIQ-Sans"),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.4),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, SURFACE]),
             ("GRID", (0, 0), (-1, -1), 0.45, BORDER),
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
         ])
     )
     story.append(p_tbl)
@@ -863,8 +891,32 @@ def build_environmental_pdf(
             story.append(Paragraph(f"• {_esc(syn)}", st_small))
         story.append(Spacer(1, 5))
 
-        res_rows = [["Type / Domain", "Publication / Government Scheme / Research Source (Clickable)", "Date"]]
-        for art in policy_research.articles[:10]:
+        # Select balanced coverage across OpenAlex studies, government schemes, blogs, and local reporting
+        buckets: dict[str, list[Any]] = {
+            "scientific_research": [],
+            "government_scheme": [],
+            "environmental_blog": [],
+            "local_news": [],
+        }
+        for art in policy_research.articles:
+            buckets.setdefault(art.category, []).append(art)
+        curated: list[Any] = []
+        for cat_key, quota in (("scientific_research", 4), ("government_scheme", 3), ("environmental_blog", 2), ("local_news", 2)):
+            curated.extend(buckets.get(cat_key, [])[:quota])
+        if len(curated) < 10:
+            seen_u = {id(x) for x in curated}
+            for art in policy_research.articles:
+                if id(art) not in seen_u:
+                    curated.append(art)
+                if len(curated) >= 10:
+                    break
+
+        res_rows: list[Any] = [[
+            Paragraph("Type / Domain", st_tbl_hdr),
+            Paragraph("Publication / Government Scheme / Research Source (Clickable)", st_tbl_hdr),
+            Paragraph("Date", st_tbl_hdr),
+        ]]
+        for art in curated:
             cat_label = {
                 "government_scheme": "Gov Scheme",
                 "environmental_blog": "Env Blog",
@@ -877,7 +929,7 @@ def build_environmental_pdf(
                 Paragraph(link_html, st_link),
                 Paragraph(_esc(art.published_date or "Recent"), st_small),
             ])
-        r_tbl = Table(res_rows, colWidths=[27 * mm, usable_w - 50 * mm, 23 * mm])
+        r_tbl = Table(res_rows, colWidths=[27 * mm, usable_w - 51 * mm, 24 * mm])
         r_tbl.setStyle(
             TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), NAVY),
