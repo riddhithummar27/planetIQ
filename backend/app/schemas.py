@@ -42,7 +42,7 @@ class AnalyzeRequest(BaseModel):
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
     radius_km: float = Field(default=1.0, ge=0.5, le=25.0)
-    year: int = Field(default=2025, ge=2015, le=2026)
+    year: int = Field(default=2026, ge=2015, le=2026)
     force_refresh: bool = False
 
 
@@ -173,7 +173,7 @@ class HistoricalPoint(BaseModel):
     pollution_score: int
     health_score: int
     is_covid_anomaly: bool = False
-    methodology_track: str = "consistent_satellite_2020_2025"
+    methodology_track: str = "consistent_satellite_2020_2026"
 
 
 class RecommendationItem(BaseModel):

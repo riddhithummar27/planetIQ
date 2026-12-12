@@ -53,7 +53,7 @@ export function HistoricalAnalysisPanel({ analysis, loading, onRefreshHistory }:
 
   const [baseYear, setBaseYear] = useState<number>(() => sortedHistory[0]?.year ?? 2020)
   const [targetYear, setTargetYear] = useState<number>(
-    () => sortedHistory[sortedHistory.length - 1]?.year ?? 2025,
+    () => sortedHistory[sortedHistory.length - 1]?.year ?? 2026,
   )
   const [chartMode, setChartMode] = useState<ChartMode>('scores')
 
@@ -89,7 +89,7 @@ export function HistoricalAnalysisPanel({ analysis, loading, onRefreshHistory }:
           <Activity size={20} />
           <div>
             <h3>No multi-year observations loaded yet</h3>
-            <p>Click Refresh 2020–2025 GEE History to pull annual Sentinel-2, Landsat thermal, and Sentinel-5P measurements.</p>
+            <p>Click Refresh 2020–2026 GEE History to pull annual Sentinel-2, Landsat thermal, and Sentinel-5P measurements.</p>
           </div>
         </div>
         <button className="button primary" onClick={onRefreshHistory} disabled={loading}>
@@ -181,7 +181,7 @@ export function HistoricalAnalysisPanel({ analysis, loading, onRefreshHistory }:
           </label>
           <button className="button secondary" onClick={onRefreshHistory} disabled={loading}>
             <RefreshCw size={13} className={loading ? 'spin' : ''} />
-            {loading ? 'Fetching Internet + GEE...' : sortedHistory.length < 6 ? 'Fetch 2020–2025 History' : 'Refresh Internet + GEE'}
+            {loading ? 'Fetching Internet + GEE...' : sortedHistory.length < 7 ? 'Fetch 2020–2026 History' : 'Refresh Internet + GEE'}
           </button>
         </div>
       </div>

@@ -141,7 +141,7 @@ def detect_alerts(
                 severity="Informational",
                 title="Routine satellite baseline observation",
                 place=place,
-                observed_date=f"{history[-1].year if history else 2025} Composite",
+                observed_date=f"{history[-1].year if history else 2026} Composite",
                 description="No abrupt multi-year degradation crossed alert thresholds; continue routine monitoring.",
                 delta_pct=0.0,
             )

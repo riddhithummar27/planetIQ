@@ -70,7 +70,7 @@ async def analyze_environment(
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     grid_size: int = Query(default=5, ge=1, le=8),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Run full scientific EHI, domain indicators, priority index, and ML classification/prediction."""
@@ -96,7 +96,7 @@ async def get_vegetation_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Vegetation NDVI, coverage %, tree canopy separation, and historical vegetation loss."""
@@ -120,7 +120,7 @@ async def get_water_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Water NDWI/MNDWI coverage %, seasonal rainfall context, and loss tracking."""
@@ -144,7 +144,7 @@ async def get_air_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Sentinel-5P TROPOMI column gases + ground AQ guideline ratios (R, P, Air Health Score)."""
@@ -168,7 +168,7 @@ async def get_climate_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Landsat LST anomalies, standardized Z-scores, rainfall anomalies, and SPEI moisture index."""
@@ -192,7 +192,7 @@ async def get_landuse_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Built-up area ratio, urban expansion %, and contextual ecological land-use score."""
@@ -216,7 +216,7 @@ async def get_historical_analysis(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Multi-year (2020-2026) vegetation, water, pollution, climate, urban, and EHI comparison."""
@@ -236,7 +236,7 @@ async def get_future_predictions(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """XGBoost 2, 5, and 10-year projections under Scenario A vs Scenario B + live web policy & blog research."""
@@ -267,7 +267,7 @@ async def get_environmental_priority(
     polygon: str | None = Query(default=None),
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Separate Environmental Priority Index (EPI) for investigation triage."""
@@ -292,7 +292,7 @@ async def get_map_cells(
     radius_km: float = Query(default=3.0, ge=0.5, le=25.0),
     grid_size: int = Query(default=5, ge=1, le=8),
     resolution_m: int = Query(default=30, ge=10, le=500),
-    year: int = Query(default=2025, ge=2020, le=2026),
+    year: int = Query(default=2026, ge=2020, le=2026),
     mode: Literal["real", "demo"] = Query(default="real"),
 ) -> dict[str, Any]:
     """Return gridded cells, per-cell EHI, RED/YELLOW/GREEN classes, and GeoJSON geometries."""

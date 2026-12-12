@@ -409,7 +409,7 @@ def _build_demo_bundle(aoi: AOIGeometry, target_year: int) -> AcquiredEnvironmen
 async def acquire_environmental_bundle(
     aoi: AOIGeometry,
     *,
-    target_year: int = 2025,
+    target_year: int = 2026,
     ndvi_threshold: float = 0.25,
     ndwi_threshold: float = 0.05,
     mndwi_threshold: float = 0.02,
@@ -434,7 +434,7 @@ async def acquire_environmental_bundle(
     )
     aq, climate_archive, nasa_meta = await asyncio.gather(
         fetch_ground_air_quality(aoi.lat, aoi.lon),
-        fetch_historical_climate_archive(aoi.lat, aoi.lon, 2020, max(2025, target_year)),
+        fetch_historical_climate_archive(aoi.lat, aoi.lon, 2020, max(2026, target_year)),
         fetch_nasa_earthdata_metadata(aoi.bbox, target_year),
     )
 

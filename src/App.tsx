@@ -427,11 +427,11 @@ function App() {
         lat: target.lat,
         lon: target.lon,
         radius_km: activeRadius,
-        year: 2025,
+        year: 2026,
         force_refresh: forceRefresh,
       })
       setAnalysis(res)
-      // Default Overview & Summary to full AOI Spatial Average so metrics & 2025 History always match identically.
+      // Default Overview & Summary to full AOI Spatial Average so metrics & observed year History always match identically.
       // Clicking any polygon cell on the map sets selectedZone for per-sector inspection.
       setSelectedZone(null)
       const pred = await fetchPredictions(res.name)
@@ -1189,7 +1189,7 @@ function App() {
                   <RefreshCw size={13} className={loading ? 'spin' : ''} />
                   {loading ? 'Running GEE...' : 'Analyze via GEE'}
                 </button>
-                <div className="observation">YEAR <b>{analysis?.observed_year ?? 2025}</b></div>
+                <div className="observation">YEAR <b>{analysis?.observed_year ?? 2026}</b></div>
               </div>
               {gpsAccuracyNote && (
                 <div className="error-banner" style={{ marginBottom: 12, background: 'rgba(233,185,88,0.12)', borderColor: 'rgba(233,185,88,0.35)', color: '#f3d48b' }}>
@@ -1398,7 +1398,7 @@ function App() {
                 <div className="bottom-grid">
                   <div className="trend-card">
                     <div className="trend-head">
-                      <div><h2>Historical environmental trajectory</h2><p>Consistent 2020–2025 satellite track (TROPOMI uniform, 2020 COVID flagged)</p></div>
+                      <div><h2>Historical environmental trajectory</h2><p>Consistent 2020–2026 satellite track (TROPOMI uniform, 2020 COVID flagged)</p></div>
                     </div>
                     <div className="chart-legend">
                       <span><i className="blue-key" />Water</span>
@@ -2096,7 +2096,7 @@ function App() {
                         <FileText size={19} />
                         <div>
                           <b>Environmental intelligence PDF dossier ({analysis.name})</b>
-                          <small>Publication PDF with satellite AOI stress map, charts, GEE spectral indices, 2020–2025 trends, 2/5/10y forecasts, and peer-reviewed policy research</small>
+                          <small>Publication PDF with satellite AOI stress map, charts, GEE spectral indices, 2020–2026 trends, 2/5/10y forecasts, and peer-reviewed policy research</small>
                         </div>
                       </div>
                       <div className="report-buttons">
@@ -2118,7 +2118,7 @@ function App() {
                     <div>
                       <h3>
                         {loading
-                          ? `Fetching 2020–2025 history from GEE & Open-Meteo for ${activePlace.name}...`
+                          ? `Fetching 2020–2026 history from GEE & Open-Meteo for ${activePlace.name}...`
                           : hasSelectedLocation
                             ? `Fetch satellite & internet data for ${activePlace.name}`
                             : 'No location selected yet — detect GPS or search manually'}

@@ -242,6 +242,7 @@ def test_report_single_source_of_truth_and_monotonicity():
         location_name="Sarthana / Tapi Riverfront Corridor, Surat, Gujarat, India",
         latitude=21.2373,
         longitude=72.9012,
+        observed_year=2025,
         land_ratios=LandRatios(tree_pct=9.6, water_pct=21.2, built_up_pct=65.5),
         ndwi=-0.212,
         mndwi=-0.196,

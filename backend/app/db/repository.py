@@ -308,7 +308,7 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
                 pollution_score=o.pollution_score,
                 health_score=o.health_score,
                 is_covid_anomaly=(o.year == 2020),
-                methodology_track="consistent_satellite_2020_2025",
+                methodology_track="consistent_satellite_2020_2026",
             )
         )
 
@@ -320,7 +320,7 @@ def build_analysis_response(db: Session, loc: Location) -> AnalysisResponse:
         lat=loc.latitude,
         lon=loc.longitude,
         radius_km=radius_km,
-        observed_year=history[-1].year if history else 2025,
+        observed_year=history[-1].year if history else 2026,
         scores=scores,
         metrics=metrics,
         reasons=reasons,

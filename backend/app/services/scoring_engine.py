@@ -134,7 +134,7 @@ class PlanetIQReportData(BaseModel):
     latitude: float = Field(..., ge=-90.0, le=90.0)
     longitude: float = Field(..., ge=-180.0, le=180.0)
     aoi_radius_km: float = 1.0
-    observed_year: int = 2025
+    observed_year: int = 2026
     land_ratios: LandRatios
 
     # Raw satellite & AQ inputs

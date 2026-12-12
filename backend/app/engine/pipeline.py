@@ -132,7 +132,7 @@ async def run_scientific_pipeline(
     radius_km: float = 3.0,
     grid_size: int = 5,
     resolution_m: int = 30,
-    year: int = 2025,
+    year: int = 2026,
     mode: Literal["real", "demo"] = "real",
     config: ScienceConfig | None = None,
 ) -> dict[str, Any]:

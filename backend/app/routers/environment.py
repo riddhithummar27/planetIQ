@@ -121,14 +121,14 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     if existing is not None and not req.force_refresh:
         meta = (existing.osm_context or {}).get("analysis_meta") or {}
         if (
-            meta.get("schema_version") == 8
+            meta.get("schema_version") == 9
             and abs(existing.latitude - req.lat) < 0.0015
             and abs(existing.longitude - req.lon) < 0.0015
             and abs(float(meta.get("radius_km", -1.0)) - req.radius_km) < 0.05
             and int(meta.get("target_year", 0)) == req.year
         ):
             cached = build_analysis_response(db, existing)
-            if len(cached.history) >= 6 and cached.provenance:
+            if len(cached.history) >= 7 and cached.provenance:
                 return cached
 
     try:
@@ -142,7 +142,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
             asyncio.to_thread(fetch_location_satellite_data, req.lat, req.lon, req.radius_km, req.year),
             fetch_osm_context(req.lat, req.lon),
             fetch_ground_air_quality(req.lat, req.lon, target_year=req.year),
-            fetch_historical_climate_archive(req.lat, req.lon, 2020, max(2025, req.year)),
+            fetch_historical_climate_archive(req.lat, req.lon, 2020, max(2026, req.year)),
             fetch_nasa_power_climatology(req.lat, req.lon),
         )
     except GEEUnavailableError as exc:
@@ -301,7 +301,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
         pt.pollution_score = pt_scores.pollution_score
         pt.health_score = pt_scores.health_score
         pt.is_covid_anomaly = pt.year == 2020
-        pt.methodology_track = "consistent_satellite_2020_2025"
+        pt.methodology_track = f"consistent_satellite_2020_{req.year}"
 
     recs = generate_recommendations(place_name, aoi_metrics, aoi_scores)
     alerts = detect_alerts(place_name, aoi_metrics, aoi_scores, history)
@@ -337,7 +337,7 @@ async def analyze_location(req: AnalyzeRequest, db: Session = Depends(get_db)) -
     }
 
     analysis_meta = {
-        "schema_version": 8,
+        "schema_version": 9,
         "radius_km": req.radius_km,
         "target_year": req.year,
         "european_aqi": aoi_metrics.european_aqi,

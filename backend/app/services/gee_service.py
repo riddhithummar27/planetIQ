@@ -421,7 +421,7 @@ def fetch_location_satellite_data(
     lat: float,
     lon: float,
     radius_km: float = 1.0,
-    target_year: int = 2025,
+    target_year: int = 2026,
 ) -> tuple[Any, list[SpectralMetrics], list[HistoricalPoint], str, dict[str, Any]]:
     """
     Query GEE concurrently for sub-zone metrics (Cloud Score+ growing-season Sentinel-2,
@@ -438,7 +438,7 @@ def fetch_location_satellite_data(
 
     gs_start, gs_end, gs_label = _growing_season_range(target_year, lat)
     full_start, full_end = f"{target_year}-01-01", f"{target_year}-12-31"
-    prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, target_year}) if yr != target_year]
+    prior_years = [yr for yr in sorted({2020, 2021, 2022, 2023, 2024, 2025, target_year}) if yr != target_year]
 
     # Server-side fallback to full-year if growing-season has 0 clear S2 scenes.
     # Meta Canopy Height (.mosaic(), static 2018-2020 baseline) applies ONLY to target_year, never 2020-2025 history.
@@ -626,7 +626,7 @@ def fetch_location_satellite_data(
                 pollution_score=scores.pollution_score,
                 health_score=scores.health_score,
                 is_covid_anomaly=(yr == 2020),
-                methodology_track="consistent_satellite_2020_2025",
+                methodology_track="consistent_satellite_2020_2026",
             )
         )
 

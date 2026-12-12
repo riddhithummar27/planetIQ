@@ -430,7 +430,7 @@ async def _fetch_waqi_station(lat: float, lon: float) -> dict | None:
 async def fetch_ground_air_quality(
     lat: float,
     lon: float,
-    target_year: int = 2025,
+    target_year: int = 2026,
     country: str = "",
 ) -> GroundAirQuality:
     """
@@ -573,7 +573,7 @@ async def fetch_historical_climate_archive(
     lat: float,
     lon: float,
     start_year: int = 2018,
-    end_year: int = 2025,
+    end_year: int = 2026,
 ) -> dict[int, tuple[float, float, float]]:
     """
     Fetch daily weather from Open-Meteo ERA5 Historical Archive and return per year:
