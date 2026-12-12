@@ -1201,40 +1201,42 @@ function App() {
               {activeScores ? (
                 <div className="score-row">
                   <div className="score-panel">
-                    <div className="score-copy">
-                      <div className="panel-kicker">
-                        <span className="status-dot" style={{ background: stressColor(activeScores.stress_level) }} />
-                        ENVIRONMENTAL HEALTH INDEX
+                    <div className="score-panel-top">
+                      <div className="score-copy">
+                        <div className="panel-kicker">
+                          <span className="status-dot" style={{ background: stressColor(activeScores.stress_level) }} />
+                          ENVIRONMENTAL HEALTH INDEX
+                        </div>
+                        <div className="score-number">{activeScores.health_score}<span>/100</span></div>
+                        <div className="score-status">{activeScores.stress_label}</div>
                       </div>
-                      <div className="score-number">{activeScores.health_score}<span>/100</span></div>
-                      <div className="score-status">{activeScores.stress_label}</div>
-                      {activeMetrics && (
-                        <p className={`stress-verdict-box verdict-${activeScores.stress_level}`}>
-                          <b>WHY {activeScores.stress_level.toUpperCase()}:</b>{' '}
-                          {buildStressVerdictSummary(selectedZone?.zone_name ?? activePlace.name, activeScores, activeMetrics)}
-                        </p>
-                      )}
-                      <div className="score-foot">
-                        <span>
-                          Formula: (Water {activeScores.water_score} + Vegetation {activeScores.vegetation_score} + Pollution {activeScores.pollution_score}) / 3 = {activeScores.health_score}/100 · {analysis?.data_source} · Research decision-support prototype.
-                        </span>
+                      <div className="score-ring-wrap">
+                        <svg className="score-ring" viewBox="0 0 132 132" aria-label={`Score ${activeScores.health_score} out of 100`}>
+                          <circle cx="66" cy="66" r="54" fill="none" stroke="#1c333c" strokeWidth="8" />
+                          <circle
+                            cx="66" cy="66" r="54" fill="none"
+                            stroke={stressColor(activeScores.stress_level)}
+                            strokeWidth="8" strokeLinecap="round"
+                            strokeDasharray={`${activeScores.health_score * 3.39} 339`}
+                            transform="rotate(-90 66 66)"
+                          />
+                          <circle cx="66" cy="66" r="42" fill="#10232b" />
+                          <text x="66" y="63" textAnchor="middle" fill="#f3f6f3" fontSize="24" fontFamily="DM Mono">{activeScores.health_score}</text>
+                          <text x="66" y="81" textAnchor="middle" fill="#839a9c" fontSize="9" fontFamily="DM Sans">INDEX</text>
+                        </svg>
+                        <span className="ring-label">BIOME-NORMALIZED<br />HEALTH INDEX</span>
                       </div>
                     </div>
-                    <div className="score-ring-wrap">
-                      <svg className="score-ring" viewBox="0 0 132 132" aria-label={`Score ${activeScores.health_score} out of 100`}>
-                        <circle cx="66" cy="66" r="54" fill="none" stroke="#1c333c" strokeWidth="8" />
-                        <circle
-                          cx="66" cy="66" r="54" fill="none"
-                          stroke={stressColor(activeScores.stress_level)}
-                          strokeWidth="8" strokeLinecap="round"
-                          strokeDasharray={`${activeScores.health_score * 3.39} 339`}
-                          transform="rotate(-90 66 66)"
-                        />
-                        <circle cx="66" cy="66" r="42" fill="#10232b" />
-                        <text x="66" y="63" textAnchor="middle" fill="#f3f6f3" fontSize="24" fontFamily="DM Mono">{activeScores.health_score}</text>
-                        <text x="66" y="81" textAnchor="middle" fill="#839a9c" fontSize="9" fontFamily="DM Sans">INDEX</text>
-                      </svg>
-                      <span className="ring-label">RANDOM FOREST<br />CLASSIFICATION</span>
+                    {activeMetrics && (
+                      <p className={`stress-verdict-box verdict-${activeScores.stress_level}`}>
+                        <b>WHY {activeScores.stress_level.toUpperCase()}:</b>{' '}
+                        {buildStressVerdictSummary(selectedZone?.zone_name ?? activePlace.name, activeScores, activeMetrics)}
+                      </p>
+                    )}
+                    <div className="score-foot">
+                      <span>
+                        Formula: (Water {activeScores.water_score} + Vegetation {activeScores.vegetation_score} + Pollution {activeScores.pollution_score}) / 3 = {activeScores.health_score}/100 · {analysis?.data_source} · Research decision-support prototype.
+                      </span>
                     </div>
                   </div>
                   <div className="metric-grid">

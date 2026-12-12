@@ -136,3 +136,10 @@
 .stress-verdict-box.verdict-yellow b{color:#f2c96d}
 .stress-verdict-box.verdict-red{border-color:#743134;background:rgba(61,23,26,.58)}
 .stress-verdict-box.verdict-red b{color:#f7948e}
+.score-panel{display:flex;flex-direction:column;align-items:stretch;gap:8px;min-height:unset}
+.score-panel-top{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.score-panel-top .score-copy{min-width:0;flex:1}
+.score-panel .score-ring-wrap{position:static;right:auto;top:auto;transform:none;width:116px;flex:0 0 116px;text-align:center}
+.score-panel .score-ring{width:108px;height:108px}
+.score-panel .ring-label{margin-top:-2px}
+.score-panel .score-foot{margin-top:2px;line-height:1.45}
