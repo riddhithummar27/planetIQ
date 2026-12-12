@@ -1222,7 +1222,7 @@ function App() {
                           />
                           <circle cx="66" cy="66" r="42" fill="#10232b" />
                           <text x="66" y="63" textAnchor="middle" fill="#f3f6f3" fontSize="24" fontFamily="DM Mono">{activeScores.health_score}</text>
-                          <text x="66" y="81" textAnchor="middle" fill="#839a9c" fontSize="9" fontFamily="DM Sans">INDEX</text>
+                          <text x="66" y="81" textAnchor="middle" fill="#839a9c" fontSize="11" fontFamily="DM Sans">INDEX</text>
                         </svg>
                         <span className="ring-label">BIOME-NORMALIZED<br />HEALTH INDEX</span>
                       </div>
@@ -1411,8 +1411,8 @@ function App() {
                       <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={chartData} margin={{ left: -24, right: 5, top: 8, bottom: 0 }}>
                           <CartesianGrid stroke="#203740" strokeDasharray="3 5" vertical={false} />
-                          <XAxis dataKey="d" axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 10 }} />
-                          <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 10 }} />
+                          <XAxis dataKey="d" axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 11 }} />
+                          <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 11 }} />
                           <Tooltip contentStyle={{ background: '#10232b', border: '1px solid #29434c', borderRadius: 5, color: '#f3f6f3', fontSize: 11 }} />
                           <Line type="monotone" dataKey="w" stroke="#50bce3" strokeWidth={2} dot />
                           <Line type="monotone" dataKey="v" stroke="#50c991" strokeWidth={2} dot />
@@ -1860,8 +1860,8 @@ function App() {
                           <ResponsiveContainer width="100%" height="100%">
                             <AreaChart data={chartData}>
                               <CartesianGrid stroke="#203740" strokeDasharray="3 5" vertical={false} />
-                              <XAxis dataKey="d" axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 10 }} />
-                              <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 10 }} />
+                              <XAxis dataKey="d" axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 11 }} />
+                              <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ fill: '#71888c', fontSize: 11 }} />
                               <Tooltip contentStyle={{ background: '#10232b', border: '1px solid #29434c', borderRadius: 5, color: '#f3f6f3', fontSize: 11 }} />
                               <Area
                                 type="monotone"
