@@ -236,6 +236,10 @@ class ForecastMetricDelta(BaseModel):
     projected_water_score: int
     projected_vegetation_score: int
     projected_pollution_score: int
+    projected_stress_level: StressLevel = "yellow"
+    projected_ndvi: float | None = None
+    projected_lst_c: float | None = None
+    projected_tree_pct: float | None = None
     vegetation_change_pct: float
     water_change_pct: float
     pollution_change_pct: float
@@ -244,7 +248,33 @@ class ForecastMetricDelta(BaseModel):
     health_ci_high: int | None = None
     theil_sen_slope_yr: float | None = None
     mann_kendall_p: float | None = None
+    trend_significance: str = "Moderate"
     model_used: str = "Theil-Sen / Mann-Kendall Trend + Literature-Bounded Sensitivity Ranges"
+
+
+class TrendDiagnostic(BaseModel):
+    """Per-pillar non-parametric historical trajectory summary."""
+
+    pillar: str
+    slope_per_year: float
+    mann_kendall_p: float
+    significance: str
+    direction: Literal["improving", "stable", "declining"]
+    consistent_years_used: int
+
+
+class ForecastTrajectoryPoint(BaseModel):
+    """Unified historical-to-2036 point for side-by-side BAU vs Intervention plotting."""
+
+    year: int
+    label: str
+    kind: Literal["observed", "projected"]
+    no_action_health: int
+    no_action_low: int
+    no_action_high: int
+    intervention_health: int
+    intervention_low: int
+    intervention_high: int
 
 
 class PredictionsResponse(BaseModel):
@@ -254,6 +284,9 @@ class PredictionsResponse(BaseModel):
     baseline_year: int
     baseline_scores: ComponentScores
     forecasts: list[ForecastMetricDelta]
+    trajectory_series: list[ForecastTrajectoryPoint] = Field(default_factory=list)
+    trend_diagnostics: list[TrendDiagnostic] = Field(default_factory=list)
+    plantable_headroom_pct: float = 0.0
     policy_research: PolicyResearchSummary | None = None
 
 

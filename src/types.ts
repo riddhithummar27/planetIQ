@@ -202,6 +202,10 @@ export interface ForecastMetricDelta {
   projected_water_score: number
   projected_vegetation_score: number
   projected_pollution_score: number
+  projected_stress_level?: StressLevel
+  projected_ndvi?: number | null
+  projected_lst_c?: number | null
+  projected_tree_pct?: number | null
   vegetation_change_pct: number
   water_change_pct: number
   pollution_change_pct: number
@@ -210,7 +214,29 @@ export interface ForecastMetricDelta {
   health_ci_high?: number | null
   theil_sen_slope_yr?: number | null
   mann_kendall_p?: number | null
+  trend_significance?: string
   model_used: string
+}
+
+export interface TrendDiagnostic {
+  pillar: string
+  slope_per_year: number
+  mann_kendall_p: number
+  significance: string
+  direction: 'improving' | 'stable' | 'declining'
+  consistent_years_used: number
+}
+
+export interface ForecastTrajectoryPoint {
+  year: number
+  label: string
+  kind: 'observed' | 'projected'
+  no_action_health: number
+  no_action_low: number
+  no_action_high: number
+  intervention_health: number
+  intervention_low: number
+  intervention_high: number
 }
 
 export interface PolicyArticle {
@@ -245,6 +271,9 @@ export interface PredictionsResponse {
   baseline_year: number
   baseline_scores: ComponentScores
   forecasts: ForecastMetricDelta[]
+  trajectory_series?: ForecastTrajectoryPoint[]
+  trend_diagnostics?: TrendDiagnostic[]
+  plantable_headroom_pct?: number
   policy_research?: PolicyResearchSummary | null
 }
 

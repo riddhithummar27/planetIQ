@@ -508,3 +508,56 @@ def test_pdf_dossier_generation_with_charts_and_research(monkeypatch):
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 50_000
     assert pdf_bytes.count(b"/Type /Page") >= 4
+
+
+def test_powerful_forecast_bundle_ci_headroom_and_efforts():
+    from app.schemas import ComponentScores, HistoricalPoint
+
+    dense_city = SpectralMetrics(
+        ndvi=0.18, evi=0.11, ndwi=-0.22, mndwi=-0.24, lst_c=38.5,
+        no2_umol_m2=82.0, so2_umol_m2=65.0, co_mmol_m2=32.0, aerosol_index=0.7,
+        urban_fraction=0.85, tree_ratio_pct=8.0, water_ratio_pct=2.0, built_ratio_pct=85.0, other_ratio_pct=5.0,
+        pm25=52.0, pm10=88.0, us_epa_aqi=142.0, india_cpcb_naqi=87.0, european_aqi=61.0, aqi=142.0,
+    )
+    baseline = ComponentScores(
+        health_score=44, stress_level="yellow", stress_label="Moderate environmental stress",
+        water_score=41, vegetation_score=45, pollution_score=46,
+    )
+    history = [
+        HistoricalPoint(
+            year=yr, ndvi=0.22 - (yr - 2020) * 0.007, evi=0.14, ndwi=-0.20, mndwi=-0.22,
+            lst_c=36.5 + (yr - 2020) * 0.35, no2_umol_m2=70.0 + (yr - 2020) * 2.1,
+            so2_umol_m2=55.0, co_mmol_m2=28.0, aerosol_index=0.5, urban_fraction=0.80,
+            tree_ratio_pct=10.5 - (yr - 2020) * 0.4, water_ratio_pct=2.2, built_ratio_pct=82.0, other_ratio_pct=5.3,
+            water_score=44 - (yr - 2020), vegetation_score=50 - (yr - 2020), pollution_score=52 - (yr - 2020),
+            health_score=49 - (yr - 2020), is_covid_anomaly=(yr == 2020),
+        )
+        for yr in range(2020, 2027)
+    ]
+
+    forecasts, traj, diags, headroom = model_suite.forecast_bundle(
+        dense_city,
+        history,
+        baseline,
+        policy_momentum_score=90.0,
+        domain_coverage={"Vegetation": 4, "Water": 3, "Air": 4, "Climate": 2},
+        tree_effort=1.5,
+        water_effort=1.5,
+        air_effort=1.5,
+    )
+    assert len(forecasts) == 6
+    assert len(diags) == 5
+    # Observed 2021..2026 (6 non-COVID years) + 3 future horizons (2028, 2031, 2036)
+    assert len(traj) == 9
+    assert traj[0].year == 2021  # 2020 COVID anomaly excluded
+    assert traj[-1].year == 2036
+
+    for f in forecasts:
+        assert f.health_ci_low is not None and f.health_ci_high is not None
+        assert f.health_ci_low <= f.projected_health_score <= f.health_ci_high
+        if f.scenario == "sustainable_intervention":
+            # Must respect physical plantable headroom and airshed PM2.5 decoupling cap
+            assert f.vegetation_change_pct <= min(16.0, headroom) + 1e-6
+            assert f.pollution_change_pct >= -4.2 - 1e-6
+        else:
+            assert f.projected_health_score < baseline.health_score

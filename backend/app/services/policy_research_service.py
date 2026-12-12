@@ -219,8 +219,8 @@ async def research_policies_and_blogs(
         weak_terms.append('"water conservation" OR river OR flood OR lake')
     focus_clause = " OR ".join(weak_terms) if weak_terms else '"climate action" OR green OR water OR clean air'
 
-    q_schemes = f"{country_anchor} government scheme OR mission environment ({focus_clause}) 2025 OR 2026"
-    q_local = f"{city_or_district} (environment OR tree OR river OR air quality OR heat OR pollution OR green)"
+    q_schemes = f"{country_anchor} government scheme OR mission environment ({focus_clause}) 2026 OR 2027 OR 2030"
+    q_local = f"{city_or_district} (environment OR tree OR river OR air quality OR heat OR pollution OR green) 2025 OR 2026"
     q_blogs = f'(Mongabay OR "Down To Earth" OR WRI OR UNEP OR "Carbon Brief") {country_anchor} ({focus_clause})'
     q_scholar = f"{city_or_district} urban air quality green cover heat environmental"
 
@@ -262,8 +262,9 @@ async def research_policies_and_blogs(
         if art.signal_type == "risk_alert":
             risk_cnt += 1
 
-    # Empirical policy activity index (0-100) reflecting retrieved schemes & research coverage
-    momentum = min(95.0, schemes_cnt * 7.5 + blogs_cnt * 4.5 + papers_cnt * 5.0)
+    # Empirical policy activity index (0-100) reflecting retrieved schemes, domain breadth & research
+    active_domains = sum(1 for k, v in domain_cov.items() if k != "Multi-Domain" and v > 0)
+    momentum = min(96.0, schemes_cnt * 7.5 + blogs_cnt * 4.5 + papers_cnt * 5.0 + active_domains * 2.5)
     if risk_cnt > schemes_cnt:
         momentum = max(15.0, momentum - (risk_cnt - schemes_cnt) * 3.0)
 

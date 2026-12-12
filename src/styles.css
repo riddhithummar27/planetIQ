@@ -143,3 +143,19 @@
 .score-panel .score-ring{width:108px;height:108px}
 .score-panel .ring-label{margin-top:-2px}
 .score-panel .score-foot{margin-top:2px;line-height:1.45}
+.forecast-chart-card{margin:12px 0;padding:15px}
+.forecast-chart-box{height:245px;margin-top:10px}
+.forecast-sim-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+.sim-sliders{display:flex;flex-direction:column;gap:12px;margin-top:14px}
+.sim-sliders label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#b8cbc7}
+.sim-sliders label span{display:flex;justify-content:space-between;align-items:center}
+.sim-sliders label b{font:12px 'DM Mono';color:#73dba7}
+.diag-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.diag-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid #1d363f;background:#0a1c24;border-radius:4px}
+.diag-row b{display:block;font-size:12px;color:#dce8e2}
+.diag-row small{font:11px 'DM Mono';color:#839a9b}
+.diag-badge{font:11px 'DM Mono';padding:3px 7px;border-radius:3px;white-space:nowrap}
+.diag-badge.dir-improving{background:#14382c;color:#6de1a9}
+.diag-badge.dir-stable{background:#18303b;color:#8cc7db}
+.diag-badge.dir-declining{background:#3a1d20;color:#f39b95}
+@media(max-width:900px){.forecast-sim-grid{grid-template-columns:1fr}}

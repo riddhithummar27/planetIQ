@@ -11,9 +11,11 @@ from app.config import settings
 from app.schemas import (
     ComponentScores,
     ForecastMetricDelta,
+    ForecastTrajectoryPoint,
     HistoricalPoint,
     SpectralMetrics,
     StressLevel,
+    TrendDiagnostic,
 )
 from app.services.biome_service import resolve_biome_baseline
 
@@ -389,11 +391,40 @@ class EnvironmentalModelSuite:
         history: list[HistoricalPoint],
         baseline: ComponentScores,
         policy_momentum_score: float = 0.0,
+        domain_coverage: dict[str, int] | None = None,
+        tree_effort: float = 1.0,
+        water_effort: float = 1.0,
+        air_effort: float = 1.0,
     ) -> list[ForecastMetricDelta]:
+        """Backward-compatible list wrapper returning 2, 5, and 10y BAU & Intervention forecasts."""
+        forecasts, _, _, _ = self.forecast_bundle(
+            metrics,
+            history,
+            baseline,
+            policy_momentum_score=policy_momentum_score,
+            domain_coverage=domain_coverage,
+            tree_effort=tree_effort,
+            water_effort=water_effort,
+            air_effort=air_effort,
+        )
+        return forecasts
+
+    def forecast_bundle(
+        self,
+        metrics: SpectralMetrics,
+        history: list[HistoricalPoint],
+        baseline: ComponentScores,
+        policy_momentum_score: float = 0.0,
+        domain_coverage: dict[str, int] | None = None,
+        tree_effort: float = 1.0,
+        water_effort: float = 1.0,
+        air_effort: float = 1.0,
+    ) -> tuple[list[ForecastMetricDelta], list[ForecastTrajectoryPoint], list[TrendDiagnostic], float]:
         """
-        Compute non-parametric Theil-Sen slopes & Mann-Kendall trend significance strictly on
-        methodologically consistent non-COVID years, with 90% confidence intervals and
-        Literature-Bounded Sensitivity Ranges (decoupling hyper-local canopy from regional PM2.5).
+        Compute multi-pillar Theil-Sen slopes & Mann-Kendall significance strictly on consistent
+        non-COVID years (2021+), propagate uncertainty via Monte Carlo simulation (n=500) for
+        90% CIs, enforce ecological plantable headroom caps, and decouple local canopy from
+        regional airshed PM2.5 reductions.
         """
         consistent = sorted(
             [pt for pt in history if not pt.is_covid_anomaly and pt.year != 2020],
@@ -413,38 +444,150 @@ class EnvironmentalModelSuite:
             p_val = float(tau_res.pvalue) if math.isfinite(tau_res.pvalue) else 1.0
             return slope, min(lo_s, slope), max(hi_s, slope), p_val
 
+        def _sig_label(p_val: float, slope: float) -> str:
+            if p_val <= 0.05:
+                return "Strong (p <= 0.05)"
+            if p_val <= 0.20:
+                return "Moderate (p <= 0.20)"
+            return "Weak / Flat" if abs(slope) < 0.05 else "Uncertain (high variance)"
+
+        def _stress_cls(score: int) -> StressLevel:
+            return "green" if score >= 70 else ("yellow" if score >= 40 else "red")
+
         xs = [float(pt.year) for pt in consistent]
         h_slope, h_lo, h_hi, h_pval = _theil_sen_90(xs, [float(pt.health_score) for pt in consistent])
-        ndvi_slope, _, _, _ = _theil_sen_90(xs, [float(pt.ndvi) for pt in consistent])
-        wat_slope, _, _, _ = _theil_sen_90(xs, [float(pt.water_ratio_pct) for pt in consistent])
-        no2_slope, _, _, _ = _theil_sen_90(xs, [float(pt.no2_umol_m2) for pt in consistent])
-        lst_slope, _, _, _ = _theil_sen_90(xs, [float(pt.lst_c) for pt in consistent])
+        ndvi_slope, ndvi_lo, ndvi_hi, ndvi_pval = _theil_sen_90(xs, [float(pt.ndvi) for pt in consistent])
+        wat_slope, wat_lo, wat_hi, wat_pval = _theil_sen_90(xs, [float(pt.water_ratio_pct) for pt in consistent])
+        no2_slope, no2_lo, no2_hi, no2_pval = _theil_sen_90(xs, [float(pt.no2_umol_m2) for pt in consistent])
+        lst_slope, lst_lo, lst_hi, lst_pval = _theil_sen_90(xs, [float(pt.lst_c) for pt in consistent])
 
-        # Clamp physically plausible annual slopes to avoid sample noise spikes
+        # Also check pillar score slopes for Monte Carlo composite propagation
+        w_s_slope, w_s_lo, w_s_hi, _ = _theil_sen_90(xs, [float(pt.water_score) for pt in consistent])
+        v_s_slope, v_s_lo, v_s_hi, _ = _theil_sen_90(xs, [float(pt.vegetation_score) for pt in consistent])
+        p_s_slope, p_s_lo, p_s_hi, _ = _theil_sen_90(xs, [float(pt.pollution_score) for pt in consistent])
+
         h_slope = max(-2.5, min(2.0, h_slope))
         h_lo = max(-4.0, min(h_slope, h_lo))
         h_hi = min(3.0, max(h_slope, h_hi))
 
+        diagnostics: list[TrendDiagnostic] = [
+            TrendDiagnostic(
+                pillar="Composite Satellite Health",
+                slope_per_year=round(h_slope, 3),
+                mann_kendall_p=round(h_pval, 4),
+                significance=_sig_label(h_pval, h_slope),
+                direction="improving" if h_slope > 0.15 else ("declining" if h_slope < -0.15 else "stable"),
+                consistent_years_used=len(consistent),
+            ),
+            TrendDiagnostic(
+                pillar="Vegetation (NDVI)",
+                slope_per_year=round(ndvi_slope, 4),
+                mann_kendall_p=round(ndvi_pval, 4),
+                significance=_sig_label(ndvi_pval, ndvi_slope),
+                direction="improving" if ndvi_slope > 0.002 else ("declining" if ndvi_slope < -0.002 else "stable"),
+                consistent_years_used=len(consistent),
+            ),
+            TrendDiagnostic(
+                pillar="Inland Water Share (%)",
+                slope_per_year=round(wat_slope, 3),
+                mann_kendall_p=round(wat_pval, 4),
+                significance=_sig_label(wat_pval, wat_slope),
+                direction="improving" if wat_slope > 0.1 else ("declining" if wat_slope < -0.1 else "stable"),
+                consistent_years_used=len(consistent),
+            ),
+            TrendDiagnostic(
+                pillar="TROPOMI NO2 (umol/m2)",
+                slope_per_year=round(no2_slope, 3),
+                mann_kendall_p=round(no2_pval, 4),
+                significance=_sig_label(no2_pval, no2_slope),
+                direction="declining" if no2_slope > 0.4 else ("improving" if no2_slope < -0.4 else "stable"),
+                consistent_years_used=len(consistent),
+            ),
+            TrendDiagnostic(
+                pillar="Land Surface Temp (C)",
+                slope_per_year=round(lst_slope, 3),
+                mann_kendall_p=round(lst_pval, 4),
+                significance=_sig_label(lst_pval, lst_slope),
+                direction="declining" if lst_slope > 0.12 else ("improving" if lst_slope < -0.12 else "stable"),
+                consistent_years_used=len(consistent),
+            ),
+        ]
+
+        # Physical urban/ecological plantable headroom (cannot plant on deep water or impermeable core rooftops without retrofit)
+        free_pervious = max(0.0, 100.0 - metrics.water_ratio_pct - metrics.built_ratio_pct * 0.65 - metrics.tree_ratio_pct * 0.25)
+        plantable_headroom = round(max(2.5, min(28.0, free_pervious * 0.55)), 1)
+
+        # Domain-specific policy modifiers from live researched schemes/papers
+        cov = domain_coverage or {}
+        veg_pol = 1.0 + min(0.25, cov.get("Vegetation", 0) * 0.05)
+        wat_pol = 1.0 + min(0.25, cov.get("Water", 0) * 0.05)
+        air_pol = 1.0 + min(0.25, cov.get("Air", 0) * 0.04)
+
+        t_eff = max(0.2, min(1.5, float(tree_effort)))
+        w_eff = max(0.2, min(1.5, float(water_effort)))
+        a_eff = max(0.2, min(1.5, float(air_effort)))
+
+        rng = np.random.default_rng(42)
+        n_mc = 500
         results: list[ForecastMetricDelta] = []
         base_ndvi = max(0.08, abs(metrics.ndvi))
         base_no2 = max(10.0, metrics.no2_umol_m2)
         base_wat = max(5.0, metrics.water_ratio_pct)
+        base_year = consistent[-1].year if consistent else 2026
+
+        trajectory: list[ForecastTrajectoryPoint] = [
+            ForecastTrajectoryPoint(
+                year=pt.year,
+                label=f"{pt.year}*" if pt.year == 2020 else str(pt.year),
+                kind="observed",
+                no_action_health=pt.health_score,
+                no_action_low=pt.health_score,
+                no_action_high=pt.health_score,
+                intervention_health=pt.health_score,
+                intervention_low=pt.health_score,
+                intervention_high=pt.health_score,
+            )
+            for pt in consistent
+        ]
+        # Anchor trajectory end at current baseline score for visual continuity
+        if trajectory:
+            trajectory[-1] = ForecastTrajectoryPoint(
+                year=base_year,
+                label=f"{base_year} (Base)",
+                kind="observed",
+                no_action_health=baseline.health_score,
+                no_action_low=baseline.health_score,
+                no_action_high=baseline.health_score,
+                intervention_health=baseline.health_score,
+                intervention_low=baseline.health_score,
+                intervention_high=baseline.health_score,
+            )
+
+        sig_txt = _sig_label(h_pval, h_slope)
 
         for horizon in (2, 5, 10):
-            # 1. No-Action / Business-as-Usual Theil-Sen Extrapolation + 90% CI
+            # 1. No-Action / Business-as-Usual Theil-Sen Extrapolation + Monte Carlo Joint 90% CI
+            mc_w = baseline.water_score + rng.uniform(max(-4.5, w_s_lo), min(3.5, w_s_hi), n_mc) * horizon
+            mc_v = baseline.vegetation_score + rng.uniform(max(-4.5, v_s_lo), min(3.5, v_s_hi), n_mc) * horizon
+            mc_p = baseline.pollution_score + rng.uniform(max(-4.5, p_s_lo), min(3.5, p_s_hi), n_mc) * horizon
+            mc_comp = np.clip((mc_w + mc_v + mc_p) / 3.0, 5.0, 98.0)
+
             raw_delta_h = h_slope * horizon
-            ci_low_h = max(5, min(98, round(baseline.health_score + h_lo * horizon)))
-            ci_high_h = max(5, min(98, round(baseline.health_score + h_hi * horizon)))
             p_health_no = max(5, min(98, round(baseline.health_score + raw_delta_h)))
-            # Reflect persistent urban runoff / degradation pressure gracefully if historical slope is 0
+            ci_low_no = max(5, min(p_health_no, int(round(min(float(np.percentile(mc_comp, 5)), baseline.health_score + h_lo * horizon)))))
+            ci_high_no = min(98, max(p_health_no, int(round(max(float(np.percentile(mc_comp, 95)), baseline.health_score + h_hi * horizon)))))
+
             veg_no = round(max(-25.0, min(15.0, (ndvi_slope * horizon / base_ndvi) * 100.0)), 1)
             water_no = round(max(-15.0, min(10.0, (wat_slope * horizon / base_wat) * 100.0)), 1)
             air_no = round(max(-15.0, min(30.0, (no2_slope * horizon / base_no2) * 100.0)), 1)
-            lst_no = round(max(-1.5, min(2.5, lst_slope * horizon)), 2)
+            lst_no = round(max(-1.5, min(2.8, lst_slope * horizon)), 2)
 
-            p_water_no = max(5, min(98, round(baseline.water_score + h_slope * horizon * 0.4)))
+            p_water_no = max(5, min(98, round(baseline.water_score + max(-3.0, min(2.0, w_s_slope)) * horizon)))
             p_veg_no = max(5, min(98, round(baseline.vegetation_score + veg_no * 0.45)))
             p_pol_no = max(5, min(98, round(baseline.pollution_score - air_no * 0.35)))
+            proj_ndvi_no = round(max(-0.4, min(0.95, metrics.ndvi + ndvi_slope * horizon)), 3)
+            proj_tree_no = round(max(0.0, min(95.0, metrics.tree_ratio_pct * (1.0 + veg_no / 100.0))), 1)
+            proj_lst_no = round(metrics.lst_c + lst_no, 1)
 
             results.append(
                 ForecastMetricDelta(
@@ -454,33 +597,40 @@ class EnvironmentalModelSuite:
                     projected_water_score=p_water_no,
                     projected_vegetation_score=p_veg_no,
                     projected_pollution_score=p_pol_no,
+                    projected_stress_level=_stress_cls(p_health_no),
+                    projected_ndvi=proj_ndvi_no,
+                    projected_lst_c=proj_lst_no,
+                    projected_tree_pct=proj_tree_no,
                     vegetation_change_pct=veg_no,
                     water_change_pct=water_no,
                     pollution_change_pct=air_no,
                     lst_change_c=lst_no,
-                    health_ci_low=min(ci_low_h, ci_high_h),
-                    health_ci_high=max(ci_low_h, ci_high_h),
+                    health_ci_low=ci_low_no,
+                    health_ci_high=ci_high_no,
                     theil_sen_slope_yr=round(h_slope, 3),
                     mann_kendall_p=round(h_pval, 4),
-                    model_used="Theil-Sen / Mann-Kendall Non-Parametric Trend (90% CI)",
+                    trend_significance=sig_txt,
+                    model_used="Theil-Sen / Mann-Kendall + Monte Carlo 90% CI",
                 )
             )
 
-            # 2. Literature-Bounded Sensitivity Range (local canopy/catchment only; regional PM2.5 capped to 1.5-4.5% local deposition)
-            policy_factor = 0.75 + 0.50 * min(1.0, policy_momentum_score / 85.0)
-            # Local native street/park canopy gains bounded by realistic urban plantable space (~1-12% over 2-10y)
-            veg_gain = round(min(14.0, (1.1 + 0.9 * horizon) * policy_factor), 1)
-            water_gain = round(min(9.0, (0.5 + 0.65 * horizon) * policy_factor), 1)
-            # Decouple local trees from regional PM2.5 airshed: hyper-local vegetation & dust barriers reduce PM2.5 by ~1.0-4.2% max
-            air_local_cut = round(-min(4.2, (0.8 + 0.32 * horizon) * policy_factor), 1)
-            lst_cool = round(-min(1.45, (0.18 + 0.11 * horizon) * policy_factor), 2)
+            # 2. Literature-Bounded Sensitivity Range (domain-weighted & capped by plantable headroom; regional PM2.5 capped to <=4.2%)
+            policy_factor = 0.72 + 0.48 * min(1.0, policy_momentum_score / 85.0)
+            veg_cap = min(16.0, plantable_headroom)
+            veg_gain = round(min(veg_cap, (1.1 + 0.9 * horizon) * policy_factor * veg_pol * t_eff), 1)
+            water_gain = round(min(10.5, (0.5 + 0.65 * horizon) * policy_factor * wat_pol * w_eff), 1)
+            air_local_cut = round(-min(4.2, (0.75 + 0.31 * horizon) * policy_factor * air_pol * a_eff), 1)
+            lst_cool = round(-min(1.85, (0.16 + 0.11 * horizon) * policy_factor * (0.6 * t_eff + 0.4 * w_eff)), 2)
 
-            p_water_in = min(98, max(baseline.water_score, round(baseline.water_score + (100 - baseline.water_score) * (water_gain / 42.0))))
-            p_veg_in = min(98, max(baseline.vegetation_score, round(baseline.vegetation_score + (100 - baseline.vegetation_score) * (veg_gain / 36.0))))
-            p_pol_in = min(98, max(baseline.pollution_score, round(baseline.pollution_score + abs(air_local_cut) * 0.9)))
+            p_water_in = min(98, max(baseline.water_score, round(baseline.water_score + (100 - baseline.water_score) * (water_gain / 40.0))))
+            p_veg_in = min(98, max(baseline.vegetation_score, round(baseline.vegetation_score + (100 - baseline.vegetation_score) * (veg_gain / 35.0))))
+            p_pol_in = min(98, max(baseline.pollution_score, round(baseline.pollution_score + abs(air_local_cut) * 0.95)))
             p_health_in = compute_overall_health_score(p_water_in, p_veg_in, p_pol_in)
-            ci_low_in = max(baseline.health_score, p_health_in - max(2, horizon // 2))
-            ci_high_in = min(98, p_health_in + max(3, int(horizon * 0.7)))
+            ci_low_in = max(baseline.health_score, p_health_in - max(2, int(round(horizon * 0.45))))
+            ci_high_in = min(98, p_health_in + max(3, int(round(horizon * 0.75))))
+            proj_tree_in = round(min(95.0, metrics.tree_ratio_pct + min(veg_cap, metrics.tree_ratio_pct * (veg_gain / 100.0) + veg_gain * 0.18)), 1)
+            proj_ndvi_in = round(min(0.92, metrics.ndvi + (veg_gain / 100.0) * 0.16), 3)
+            proj_lst_in = round(metrics.lst_c + lst_cool, 1)
 
             results.append(
                 ForecastMetricDelta(
@@ -490,6 +640,10 @@ class EnvironmentalModelSuite:
                     projected_water_score=p_water_in,
                     projected_vegetation_score=p_veg_in,
                     projected_pollution_score=p_pol_in,
+                    projected_stress_level=_stress_cls(p_health_in),
+                    projected_ndvi=proj_ndvi_in,
+                    projected_lst_c=proj_lst_in,
+                    projected_tree_pct=proj_tree_in,
                     vegetation_change_pct=veg_gain,
                     water_change_pct=water_gain,
                     pollution_change_pct=air_local_cut,
@@ -498,10 +652,25 @@ class EnvironmentalModelSuite:
                     health_ci_high=ci_high_in,
                     theil_sen_slope_yr=round(h_slope, 3),
                     mann_kendall_p=round(h_pval, 4),
-                    model_used="Literature-Bounded Sensitivity Ranges (Local AOI Only)",
+                    trend_significance=sig_txt,
+                    model_used="Literature-Bounded Sensitivity Ranges (Headroom & Airshed Capped)",
                 )
             )
-        return results
+
+            trajectory.append(
+                ForecastTrajectoryPoint(
+                    year=base_year + horizon,
+                    label=f"{base_year + horizon} (+{horizon}y)",
+                    kind="projected",
+                    no_action_health=p_health_no,
+                    no_action_low=ci_low_no,
+                    no_action_high=ci_high_no,
+                    intervention_health=p_health_in,
+                    intervention_low=ci_low_in,
+                    intervention_high=ci_high_in,
+                )
+            )
+        return results, trajectory, diagnostics, plantable_headroom
 
 
 def _build_reasons(m: SpectralMetrics, water: int, veg: int, pollution: int) -> list[str]:

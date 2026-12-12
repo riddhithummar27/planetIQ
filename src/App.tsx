@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { Area, AreaChart, CartesianGrid, ComposedChart, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import {
   Activity, AlertTriangle, ArrowRight, ArrowUpRight, Bell, Bookmark, Check,
   ChevronDown, ChevronRight, CircleHelp, Compass, Download, Droplets,
@@ -235,6 +235,10 @@ function App() {
 
   const [horizon, setHorizon] = useState<2 | 5 | 10>(5)
   const [scenario, setScenario] = useState<'no_action' | 'sustainable_intervention'>('no_action')
+  const [treeEffort, setTreeEffort] = useState(1.0)
+  const [waterEffort, setWaterEffort] = useState(1.0)
+  const [airEffort, setAirEffort] = useState(1.0)
+  const [simBusy, setSimBusy] = useState(false)
   const [policyFilter, setPolicyFilter] = useState<string>('all')
   const [policyBusy, setPolicyBusy] = useState(false)
   const [filter, setFilter] = useState('All')
@@ -1899,47 +1903,206 @@ function App() {
                           </div>
                         </div>
                         <div>
-                          <span className="panel-kicker">SCENARIO</span>
+                          <span className="panel-kicker">SCENARIO FOCUS</span>
                           <div className="filter-tabs horizon-tabs">
                             <button className={scenario === 'no_action' ? 'active' : ''} onClick={() => setScenario('no_action')}>No environmental action</button>
                             <button className={scenario === 'sustainable_intervention' ? 'active' : ''} onClick={() => setScenario('sustainable_intervention')}>Sustainable intervention</button>
                           </div>
                         </div>
                       </div>
+
                       {activeForecast && (
-                        <div className="forecast-cards">
-                          <div className="forecast-card">
-                            <span className="forecast-icon green"><Leaf size={15} /></span>
-                            <small>PROJECTED HEALTH SCORE</small>
-                            <b className={activeForecast.projected_health_score >= activeScores.health_score ? 'good-change' : 'caution-change'}>
-                              {activeForecast.projected_health_score}/100
-                            </b>
-                            <i>Tree cover: {activeForecast.vegetation_change_pct > 0 ? '+' : ''}{activeForecast.vegetation_change_pct}% · {horizon}y</i>
-                          </div>
-                          <div className="forecast-card">
-                            <span className="forecast-icon blue"><Droplets size={15} /></span>
-                            <small>WATER COVERAGE</small>
-                            <b className={activeForecast.water_change_pct >= 0 ? 'good-change' : 'caution-change'}>
-                              {activeForecast.water_change_pct > 0 ? '+' : ''}{activeForecast.water_change_pct}%
-                            </b>
-                            <i>Projected water score: {activeForecast.projected_water_score}/100</i>
-                          </div>
-                          <div className="forecast-card">
-                            <span className="forecast-icon amber"><Wind size={15} /></span>
-                            <small>ATMOSPHERIC POLLUTION</small>
-                            <b className={activeForecast.pollution_change_pct <= 0 ? 'good-change' : 'caution-change'}>
-                              {activeForecast.pollution_change_pct > 0 ? '+' : ''}{activeForecast.pollution_change_pct}%
-                            </b>
-                            <i>Surface temp delta: {activeForecast.lst_change_c > 0 ? '+' : ''}{activeForecast.lst_change_c} °C</i>
-                          </div>
-                        </div>
+                        <>
+                          {(() => {
+                            const bau = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'no_action')
+                            const intv = predictions?.forecasts.find((f) => f.horizon_years === horizon && f.scenario === 'sustainable_intervention')
+                            const avoidedLoss = bau && intv ? intv.projected_health_score - bau.projected_health_score : 0
+                            return (
+                              <>
+                                <div className="forecast-cards">
+                                  <div className="forecast-card">
+                                    <span className="forecast-icon green"><Leaf size={15} /></span>
+                                    <small>PROJECTED HEALTH ({horizon}Y)</small>
+                                    <b className={activeForecast.projected_health_score >= activeScores.health_score ? 'good-change' : 'caution-change'}>
+                                      {activeForecast.projected_health_score}/100
+                                    </b>
+                                    <i>
+                                      90% CI {activeForecast.health_ci_low ?? activeForecast.projected_health_score}–{activeForecast.health_ci_high ?? activeForecast.projected_health_score} · {(activeForecast.projected_stress_level ?? activeScores.stress_level).toUpperCase()}
+                                    </i>
+                                  </div>
+                                  <div className="forecast-card">
+                                    <span className="forecast-icon blue"><Droplets size={15} /></span>
+                                    <small>CANOPY &amp; HYDROLOGY ({horizon}Y)</small>
+                                    <b className={activeForecast.vegetation_change_pct >= 0 ? 'good-change' : 'caution-change'}>
+                                      Veg {activeForecast.vegetation_change_pct > 0 ? '+' : ''}{activeForecast.vegetation_change_pct}% · H₂O {activeForecast.water_change_pct > 0 ? '+' : ''}{activeForecast.water_change_pct}%
+                                    </b>
+                                    <i>
+                                      {activeForecast.projected_tree_pct != null ? `Tree ${activeForecast.projected_tree_pct.toFixed(1)}% · ` : ''}
+                                      {activeForecast.projected_ndvi != null ? `NDVI ${activeForecast.projected_ndvi.toFixed(3)} · ` : ''}
+                                      Water score {activeForecast.projected_water_score}/100
+                                    </i>
+                                  </div>
+                                  <div className="forecast-card">
+                                    <span className="forecast-icon amber"><Wind size={15} /></span>
+                                    <small>HEAT, AIR &amp; AVOIDED LOSS</small>
+                                    <b className={avoidedLoss > 0 ? 'good-change' : 'caution-change'}>
+                                      {avoidedLoss >= 0 ? `+${avoidedLoss}` : avoidedLoss} pts vs BAU
+                                    </b>
+                                    <i>
+                                      Air {activeForecast.pollution_change_pct > 0 ? '+' : ''}{activeForecast.pollution_change_pct}% · {activeForecast.projected_lst_c != null ? `LST ${activeForecast.projected_lst_c.toFixed(1)} °C ` : ''}({activeForecast.lst_change_c > 0 ? '+' : ''}{activeForecast.lst_change_c} °C)
+                                    </i>
+                                  </div>
+                                </div>
+
+                                {(predictions?.trajectory_series?.length ?? 0) > 0 && (
+                                  <div className="trend-card forecast-chart-card">
+                                    <div className="trend-head">
+                                      <div>
+                                        <h2>Multi-Horizon Trajectory ({predictions?.baseline_year ?? 2026} → {(predictions?.baseline_year ?? 2026) + 10})</h2>
+                                        <p>Consistent satellite track compared against No-Action Theil-Sen drift &amp; Bounded Sustainable Intervention (with 90% CI bounds)</p>
+                                      </div>
+                                      {predictions?.plantable_headroom_pct != null && (
+                                        <span className="demo-caption">PLANTABLE HEADROOM CAP: {predictions.plantable_headroom_pct.toFixed(1)}%</span>
+                                      )}
+                                    </div>
+                                    <div className="forecast-chart-box">
+                                      <ResponsiveContainer width="100%" height="100%">
+                                        <ComposedChart data={predictions?.trajectory_series ?? []} margin={{ left: -16, right: 12, top: 10, bottom: 2 }}>
+                                          <CartesianGrid stroke="#203740" strokeDasharray="3 5" vertical={false} />
+                                          <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#8ba1a3', fontSize: 11 }} />
+                                          <YAxis domain={[0, 100]} axisLine={false} tickLine={false} tick={{ fill: '#8ba1a3', fontSize: 11 }} />
+                                          <Tooltip contentStyle={{ background: '#10232b', border: '1px solid #29434c', borderRadius: 6, color: '#f3f6f3', fontSize: 12 }} />
+                                          <Legend wrapperStyle={{ fontSize: 11 }} />
+                                          <ReferenceLine y={70} stroke="#4bc89044" strokeDasharray="4 4" />
+                                          <ReferenceLine y={40} stroke="#ec686444" strokeDasharray="4 4" />
+                                          <Area type="monotone" dataKey="intervention_high" name="Intervention 90% High" stroke="none" fill="#4bc890" fillOpacity={0.09} />
+                                          <Area type="monotone" dataKey="no_action_low" name="BAU 90% Low" stroke="none" fill="#ec6864" fillOpacity={0.08} />
+                                          <Line type="monotone" dataKey="no_action_health" name="Scenario A: No Action (Theil-Sen)" stroke="#ec6864" strokeWidth={2.5} strokeDasharray="6 4" dot={{ r: 3.5 }} />
+                                          <Line type="monotone" dataKey="intervention_health" name="Scenario B: Sustainable Intervention" stroke="#4bc890" strokeWidth={2.5} dot={{ r: 3.5 }} />
+                                        </ComposedChart>
+                                      </ResponsiveContainer>
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="forecast-sim-grid">
+                                  <div className="trend-card">
+                                    <div className="trend-head">
+                                      <div>
+                                        <h2>Bounded Local Intervention Simulator</h2>
+                                        <p>Test local AOI intensity within biome plantable headroom ({predictions?.plantable_headroom_pct?.toFixed(1) ?? 'N/A'}%) &amp; airshed PM2.5 cap (≤4.2%)</p>
+                                      </div>
+                                      <button
+                                        className="button primary"
+                                        disabled={simBusy || !analysis}
+                                        onClick={() => {
+                                          if (!analysis) return
+                                          setSimBusy(true)
+                                          void fetchPredictions(analysis.name, { treeEffort, waterEffort, airEffort })
+                                            .then((p) => {
+                                              setPredictions(p)
+                                              notify('Recalculated 2/5/10y sensitivity projections')
+                                            })
+                                            .finally(() => setSimBusy(false))
+                                        }}
+                                      >
+                                        <RefreshCw size={13} className={simBusy ? 'spin' : ''} />
+                                        {simBusy ? 'Simulating...' : 'Run Sensitivity'}
+                                      </button>
+                                    </div>
+                                    <div className="sim-sliders">
+                                      <label>
+                                        <span>Native Canopy Planting Intensity <b>{Math.round(treeEffort * 100)}%</b></span>
+                                        <input className="range" type="range" min={0.2} max={1.5} step={0.1} value={treeEffort} onChange={(e) => setTreeEffort(Number(e.target.value))} />
+                                      </label>
+                                      <label>
+                                        <span>Rainwater &amp; Permeable Recharge <b>{Math.round(waterEffort * 100)}%</b></span>
+                                        <input className="range" type="range" min={0.2} max={1.5} step={0.1} value={waterEffort} onChange={(e) => setWaterEffort(Number(e.target.value))} />
+                                      </label>
+                                      <label>
+                                        <span>Corridor Dust &amp; Transit Buffer <b>{Math.round(airEffort * 100)}%</b></span>
+                                        <input className="range" type="range" min={0.2} max={1.5} step={0.1} value={airEffort} onChange={(e) => setAirEffort(Number(e.target.value))} />
+                                      </label>
+                                    </div>
+                                  </div>
+
+                                  {(predictions?.trend_diagnostics?.length ?? 0) > 0 && (
+                                    <div className="trend-card">
+                                      <div className="trend-head">
+                                        <div>
+                                          <h2>Mann-Kendall &amp; Theil-Sen Diagnostics</h2>
+                                          <p>Non-parametric slopes strictly across non-COVID years (excl. 2020)</p>
+                                        </div>
+                                      </div>
+                                      <div className="diag-list">
+                                        {predictions?.trend_diagnostics?.map((d) => (
+                                          <div className="diag-row" key={d.pillar}>
+                                            <div>
+                                              <b>{d.pillar}</b>
+                                              <small>{d.slope_per_year > 0 ? '+' : ''}{d.slope_per_year}/yr · {d.significance}</small>
+                                            </div>
+                                            <span className={`diag-badge dir-${d.direction}`}>{d.direction.toUpperCase()} · p={d.mann_kendall_p.toFixed(2)}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="trend-card" style={{ marginTop: 10 }}>
+                                  <div className="trend-head">
+                                    <div>
+                                      <h2>2, 5 &amp; 10-Year Scenario Comparison Matrix</h2>
+                                      <p>Business-as-Usual drift vs. Headroom-Capped Sustainable Intervention</p>
+                                    </div>
+                                  </div>
+                                  <div className="history-table-scroll">
+                                    <table className="history-table">
+                                      <thead>
+                                        <tr>
+                                          <th>Horizon</th>
+                                          <th>No Action Health (90% CI)</th>
+                                          <th>Intervention Health (90% CI)</th>
+                                          <th>Net Gain</th>
+                                          <th>Tree / NDVI</th>
+                                          <th>LST Target</th>
+                                          <th>Local Air Δ</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {([2, 5, 10] as const).map((h) => {
+                                          const bRow = predictions?.forecasts.find((f) => f.horizon_years === h && f.scenario === 'no_action')
+                                          const iRow = predictions?.forecasts.find((f) => f.horizon_years === h && f.scenario === 'sustainable_intervention')
+                                          if (!bRow || !iRow) return null
+                                          const net = iRow.projected_health_score - bRow.projected_health_score
+                                          return (
+                                            <tr key={h} className={horizon === h ? 'selected-year-row' : ''}>
+                                              <td>+<b>{h}</b> Yr ({(predictions?.baseline_year ?? 2026) + h})</td>
+                                              <td><span className={`year-score-pill pill-${bRow.projected_stress_level ?? 'yellow'}`}>{bRow.projected_health_score}/100 ({bRow.health_ci_low}–{bRow.health_ci_high})</span></td>
+                                              <td><span className={`year-score-pill pill-${iRow.projected_stress_level ?? 'green'}`}>{iRow.projected_health_score}/100 ({iRow.health_ci_low}–{iRow.health_ci_high})</span></td>
+                                              <td className="good-text">+{net} pts</td>
+                                              <td>{iRow.projected_tree_pct != null ? `${iRow.projected_tree_pct.toFixed(1)}%` : `+${iRow.vegetation_change_pct}%`} ({iRow.projected_ndvi?.toFixed(3) ?? '—'})</td>
+                                              <td>{bRow.projected_lst_c?.toFixed(1) ?? '—'}°C → {iRow.projected_lst_c?.toFixed(1) ?? '—'}°C</td>
+                                              <td>{iRow.pollution_change_pct.toFixed(1)}% (local)</td>
+                                            </tr>
+                                          )
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </>
+                            )
+                          })()}
+                        </>
                       )}
-                      <div className="forecast-caveat">
+
+                      <div className="forecast-caveat" style={{ marginTop: 12 }}>
                         <CircleHelp size={14} />
                         <span>
-                          <b>Model:</b> {activeForecast?.model_used ?? 'Theil-Sen / Mann-Kendall Non-Parametric Trend (90% CI)'}.
+                          <b>Model:</b> {activeForecast?.model_used ?? 'Theil-Sen / Mann-Kendall + Monte Carlo 90% CI'}.
                           {activeForecast?.health_ci_low != null && activeForecast?.health_ci_high != null && (
-                            <> 90% CI health range: <b>{activeForecast.health_ci_low}–{activeForecast.health_ci_high}/100</b>.</>
+                            <> 90% CI health range: <b>{activeForecast.health_ci_low}–{activeForecast.health_ci_high}/100</b> ({activeForecast.trend_significance ?? 'Moderate'}).</>
                           )}
                           {' '}Intervention scenarios report literature-bounded AOI sensitivity ranges and do not attribute regional PM2.5 reductions to local tree planting alone.
                         </span>

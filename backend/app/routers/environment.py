@@ -388,9 +388,12 @@ def get_rankings(db: Session = Depends(get_db)) -> list[RankingItem]:
 @router.get("/predictions", response_model=PredictionsResponse)
 async def get_predictions(
     location_name: str = Query(..., min_length=1),
+    tree_effort: float = Query(default=1.0, ge=0.2, le=1.5),
+    water_effort: float = Query(default=1.0, ge=0.2, le=1.5),
+    air_effort: float = Query(default=1.0, ge=0.2, le=1.5),
     db: Session = Depends(get_db),
 ) -> PredictionsResponse:
-    """Run XGBoost 2, 5, and 10-year scenario forecasts enriched with live web government schemes & blogs."""
+    """Run multi-pillar Theil-Sen, Monte Carlo 90% CI & bounded 2/5/10y sensitivity forecasts + live web research."""
     _require_db()
     loc = get_location_by_name(db, location_name)
     if loc is None:
@@ -404,17 +407,24 @@ async def get_predictions(
         vegetation_score=analysis.scores.vegetation_score,
         pollution_score=analysis.scores.pollution_score,
     )
-    forecasts = model_suite.forecast(
+    forecasts, trajectory, diagnostics, headroom = model_suite.forecast_bundle(
         analysis.metrics,
         analysis.history,
         analysis.scores,
         policy_momentum_score=policy_summary.policy_momentum_score,
+        domain_coverage=policy_summary.domain_coverage,
+        tree_effort=tree_effort,
+        water_effort=water_effort,
+        air_effort=air_effort,
     )
     return PredictionsResponse(
         location_name=analysis.name,
         baseline_year=analysis.observed_year,
         baseline_scores=analysis.scores,
         forecasts=forecasts,
+        trajectory_series=trajectory,
+        trend_diagnostics=diagnostics,
+        plantable_headroom_pct=headroom,
         policy_research=policy_summary,
     )
 

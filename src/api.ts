@@ -65,8 +65,15 @@ export function fetchRankings(): Promise<RankingItem[]> {
   return requestJson<RankingItem[]>('/api/rankings')
 }
 
-export function fetchPredictions(locationName: string): Promise<PredictionsResponse> {
-  return requestJson<PredictionsResponse>(`/api/predictions?location_name=${encodeURIComponent(locationName)}`)
+export function fetchPredictions(
+  locationName: string,
+  efforts?: { treeEffort?: number; waterEffort?: number; airEffort?: number },
+): Promise<PredictionsResponse> {
+  const params = new URLSearchParams({ location_name: locationName })
+  if (efforts?.treeEffort != null) params.set('tree_effort', String(efforts.treeEffort))
+  if (efforts?.waterEffort != null) params.set('water_effort', String(efforts.waterEffort))
+  if (efforts?.airEffort != null) params.set('air_effort', String(efforts.airEffort))
+  return requestJson<PredictionsResponse>(`/api/predictions?${params.toString()}`)
 }
 
 export function compareLocations(locationA: string, locationB: string): Promise<CompareResponse> {
