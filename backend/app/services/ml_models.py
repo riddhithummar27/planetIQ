@@ -193,8 +193,16 @@ class EnvironmentalModelSuite:
     """Manages Random Forest classification/scoring and XGBoost future projections."""
 
     def __init__(self, model_dir: Path | None = None) -> None:
-        self.model_dir = model_dir or settings.model_dir
-        self.model_dir.mkdir(parents=True, exist_ok=True)
+        preferred = model_dir or settings.model_dir
+        try:
+            preferred.mkdir(parents=True, exist_ok=True)
+            probe = preferred / ".write_probe"
+            probe.touch()
+            probe.unlink(missing_ok=True)
+            self.model_dir = preferred
+        except OSError:
+            self.model_dir = Path("/tmp/planetiq_models")
+            self.model_dir.mkdir(parents=True, exist_ok=True)
         self.rf_scorer: RandomForestRegressor | None = None
         self.rf_classifier: RandomForestClassifier | None = None
         self.xgb_forecaster: XGBRegressor | None = None
@@ -263,9 +271,12 @@ class EnvironmentalModelSuite:
         )
         self.xgb_forecaster.fit(X_fc, y_fc)
 
-        joblib.dump(self.rf_scorer, scorer_path)
-        joblib.dump(self.rf_classifier, clf_path)
-        joblib.dump(self.xgb_forecaster, xgb_path)
+        try:
+            joblib.dump(self.rf_scorer, scorer_path)
+            joblib.dump(self.rf_classifier, clf_path)
+            joblib.dump(self.xgb_forecaster, xgb_path)
+        except OSError:
+            pass
 
     def is_ready(self) -> bool:
         return all([self.rf_scorer is not None, self.rf_classifier is not None, self.xgb_forecaster is not None])

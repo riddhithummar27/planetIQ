@@ -48,10 +48,17 @@ def initialize_gee() -> tuple[bool, str]:
                 creds = ee.ServiceAccountCredentials(cred_obj["client_email"], key_data=decoded)
                 ee.Initialize(credentials=creds, project=project)
             else:
-                ee_cfg = Path.home() / ".config" / "earthengine"
-                ee_cfg.mkdir(parents=True, exist_ok=True)
-                (ee_cfg / "credentials").write_text(decoded, encoding="utf-8")
-                ee.Initialize(project=project)
+                from google.oauth2.credentials import Credentials
+
+                creds = Credentials(
+                    None,
+                    refresh_token=cred_obj["refresh_token"],
+                    token_uri=cred_obj.get("token_uri") or ee.oauth.TOKEN_URI,
+                    client_id=cred_obj.get("client_id") or ee.oauth.CLIENT_ID,
+                    client_secret=cred_obj.get("client_secret") or ee.oauth.CLIENT_SECRET,
+                    scopes=cred_obj.get("scopes") or ee.oauth.SCOPES,
+                )
+                ee.Initialize(credentials=creds, project=project)
         else:
             ee.Initialize(project=project)
         _gee_initialized = True
